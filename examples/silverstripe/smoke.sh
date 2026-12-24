@@ -40,6 +40,13 @@ run_connector() { # label db_class connector_name schema [service]
     check "CMS tables created"                  "Table SiteTree: created"    "$out"
     check "example table created"               "Table ProofRecord: created" "$out"
 
+    # A build of an unchanged site must find the schema as it left it: every column
+    # and index it reads back has to look the way it was declared.
+    out="$("${ss[@]}" vendor/bin/sake dev/build flush=1 2>&1)"
+    check "second dev/build completes"          "Database build completed"   "$out"
+    check "second dev/build changes nothing"    "changes=0" \
+          "changes=$(grep -cE '(Field|Index|Table) .*: (created|changed|renamed)' <<<"$out")"
+
     out="$("${ss[@]}" vendor/bin/sake dev/tasks/mysql2pg-driver-report flush=1 2>&1)"
     check "connector is $connector"             "connector=$connector"       "$out"
     printf '       %s\n' "$(grep -o 'DRIVER .*' <<<"$out" | head -1)"

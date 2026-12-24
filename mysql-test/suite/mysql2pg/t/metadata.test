@@ -26,3 +26,7 @@ SHOW CREATE VIEW mtr_customer_totals;
 DROP VIEW mtr_customer_totals;
 DROP TABLE mtr_order_items;
 
+
+SET NAMES latin1 COLLATE latin1_bin;
+SHOW VARIABLES LIKE 'collation_connection';
+SET NAMES utf8mb4;

@@ -3,7 +3,6 @@ use std::{
     io,
     sync::{
         atomic::{AtomicU32, Ordering},
-        OnceLock,
         Arc, LazyLock, Mutex,
     },
 };
@@ -16,15 +15,15 @@ use opensrv_mysql::{
     ValueInner,
 };
 use regex::Regex;
-use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
 use tokio::{io::split, net::TcpListener};
 
 use crate::{
+    charset::Charset,
     config::{AppConfig, TranslatorConfig},
     error::MiddlewareError,
-    executor::{ColumnKind, PgParam, PostgresExecutor, QueryResult, SessionPostgresExecutor},
-    parser::{parse_mysql_sql, parse_postgres_sql},
-    translator::{translate_sql, TranslationResult},
+    executor::{transaction_state_change, ColumnKind, FieldValue, PgParam, PostgresExecutor, QueryResult, SessionPostgresExecutor},
+    session::{expression_label, parse_set, plain_value, quote_literal, select_item_sources, skip_opaque, Assignment, Session},
+    translator::{count_without_limit, translate_sql, ResultLabel, TranslationResult},
 };
 
 #[derive(Debug)]
@@ -73,14 +72,12 @@ impl MySqlFrontendFactory {
             executor: Arc::new(SessionPostgresExecutor::new(self.connection_string.clone())),
             next_statement_id: 1,
             prepared: HashMap::new(),
-            connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
-            current_db: default_database_name(),
-            last_insert_id: 0,
-            session_charset: "utf8mb4".to_string(),
-            session_collation: "utf8mb4_general_ci".to_string(),
-            session_sql_mode: "NO_AUTO_VALUE_ON_ZERO".to_string(),
-            in_transaction: false,
-            transaction_isolation: "REPEATABLE-READ".to_string(),
+            multi_statements: false,
+            session: Session::new(
+                NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+                MYSQL_COMPAT_VERSION.clone(),
+                MYSQL_COMPAT_VERSION_COMMENT.clone(),
+            ),
         }
     }
 }
@@ -88,8 +85,6 @@ impl MySqlFrontendFactory {
 static NEXT_CONNECTION_ID: AtomicU32 = AtomicU32::new(9);
 static KILLED_CONNECTION_IDS: LazyLock<Mutex<HashSet<u32>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
-static DEFAULT_DATABASE_NAME: LazyLock<Mutex<Option<String>>> =
-    LazyLock::new(|| Mutex::new(None));
 /// The server version reported to clients.
 ///
 /// Applications gate features on this, and they do not all want the same answer:
@@ -150,18 +145,6 @@ fn mysql_error_kind_for_message(msg: &str) -> ErrorKind {
         _ => ErrorKind::ER_UNKNOWN_ERROR,
     }
 }
-static SELECT_SYSTEM_VARIABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?ix)
-        ^\s*SELECT\s+
-        @@(?:(SESSION|GLOBAL)\.)?([A-Z_][A-Z0-9_]*)
-        (?:\s+(?:AS\s+)?`?([A-Z_][A-Z0-9_]*)`?)?
-        \s*;?\s*$
-        "#,
-    )
-    .expect("valid system variable SELECT regex")
-});
-
 pub async fn serve_mysql(factory: MySqlFrontendFactory, bind_addr: String) -> anyhow::Result<()> {
     let listener = TcpListener::bind(&bind_addr).await?;
     tracing::info!("mysql-compatible frontend listening on {}", bind_addr);
@@ -198,11 +181,8 @@ pub async fn serve_mysql(factory: MySqlFrontendFactory, bind_addr: String) -> an
 }
 
 struct PreparedStatement {
-    original_sql: String,
-    postgres_sql: String,
-    params: Vec<Column>,
-    columns: Vec<Column>,
-    canned_rows: Option<(Vec<String>, Vec<Vec<String>>)>,
+    sql: String,
+    param_count: usize,
 }
 
 struct MySqlBackend {
@@ -210,15 +190,615 @@ struct MySqlBackend {
     executor: Arc<dyn PostgresExecutor>,
     next_statement_id: u32,
     prepared: HashMap<u32, PreparedStatement>,
-    connection_id: u32,
-    current_db: Option<String>,
-    last_insert_id: u64,
-    session_charset: String,
-    session_collation: String,
-    session_sql_mode: String,
-    /// Whether a transaction is open, so OK packets can report it.
-    in_transaction: bool,
-    transaction_isolation: String,
+    session: Session,
+    /// Whether the client may send several statements at once.
+    multi_statements: bool,
+}
+
+/// What a statement produced, for the protocol layer to write.
+enum Outcome {
+    Done(OkResponse),
+    Rows(QueryResult),
+}
+
+/// An error as the client sees it.
+struct Failed(ErrorKind, String);
+
+/// A result value as it would be written in SQL.
+fn sql_literal(value: Option<String>, kind: &ColumnKind) -> String {
+    match value {
+        None => "NULL".to_string(),
+        Some(value) if matches!(kind, ColumnKind::Bool | ColumnKind::Short | ColumnKind::Int | ColumnKind::BigInt | ColumnKind::Double | ColumnKind::Decimal) => value,
+        Some(value) => quote_literal(&value),
+    }
+}
+
+/// Takes `INTO @a, @b` out of a SELECT.
+fn split_into_variables(sql: &str) -> Option<(String, Vec<String>)> {
+    static INTO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = INTO.get_or_init(|| regex::Regex::new(r"(?i)^INTO\s+(@[\w$.]+(?:\s*,\s*@[\w$.]+)*)").expect("valid INTO regex"));
+    let mut i = 0;
+    while i < sql.len() {
+        if let Some(end) = crate::session::skip_opaque(sql, i) {
+            i = end;
+            continue;
+        }
+        if matches!(sql.as_bytes()[i], b'i' | b'I') && i > 0 && !sql.as_bytes()[i - 1].is_ascii_alphanumeric() && sql.as_bytes()[i - 1] != b'_' {
+            if let Some(caps) = pattern.captures(&sql[i..]) {
+                let names = caps[1].split(',').map(|n| n.trim().trim_start_matches('@').to_ascii_lowercase()).collect();
+                return Some((format!("{} {}", &sql[..i], &sql[i + caps[0].len()..]), names));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+impl From<MiddlewareError> for Failed {
+    fn from(err: MiddlewareError) -> Self {
+        let message = err.to_string();
+        let kind = match err {
+            MiddlewareError::Parse(_) => ErrorKind::ER_PARSE_ERROR,
+            MiddlewareError::Translation(_) if !PG_SQLSTATE_RE.is_match(&message) => ErrorKind::ER_PARSE_ERROR,
+            _ => mysql_error_kind_for_message(&message),
+        };
+        Failed(kind, message)
+    }
+}
+
+/// First keyword of a statement, upper-cased.
+fn first_word(sql: &str) -> String {
+    sql.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_uppercase()
+}
+
+impl MySqlBackend {
+    /// An OK packet carrying the session's transaction status.
+    ///
+    /// MySQL clients do not track this themselves: PDO's `inTransaction()` and its
+    /// commit/rollback bookkeeping read SERVER_STATUS_IN_TRANS out of the server's
+    /// OK packet. Without it, a client sees `beginTransaction()` silently fail to
+    /// take effect and then reports "There is no active transaction" on commit.
+    fn ok(&self) -> OkResponse {
+        let mut status_flags = StatusFlags::empty();
+        status_flags.set(StatusFlags::SERVER_STATUS_IN_TRANS, self.session.in_transaction);
+        status_flags.set(StatusFlags::SERVER_STATUS_AUTOCOMMIT, self.session.is_on("autocommit"));
+        // Clients escape values by this one, so it has to be right.
+        status_flags.set(StatusFlags::SERVER_STATUS_NO_BACKSLASH_ESCAPES, self.session.no_backslash_escapes());
+        OkResponse { status_flags, ..Default::default() }
+    }
+
+    fn done(&self) -> Result<Outcome, Failed> {
+        Ok(Outcome::Done(self.ok()))
+    }
+
+    fn schema(&self) -> Option<String> {
+        self.session.database.clone()
+    }
+
+    fn translator_config(&self) -> TranslatorConfig {
+        let mut cfg = self.config.translator.clone();
+        cfg.ansi_quotes = self.session.ansi_quotes();
+        cfg
+    }
+
+    /// Runs one statement, from either protocol.
+    async fn process(&mut self, sql: &str, params: &[PgParam]) -> Result<Outcome, Failed> {
+        let outcome = self.dispatch(sql, params).await.map_err(|failed| self.in_mysql_words(failed, sql));
+        self.session.last_error = outcome.as_ref().err().map(|Failed(kind, message)| (*kind as u16, message.clone()));
+        outcome
+    }
+
+    fn in_mysql_words(&self, Failed(kind, message): Failed, sql: &str) -> Failed {
+        let mysql8 = !self.session.version.contains("MariaDB") && self.session.version.starts_with(['8', '9']);
+        let (kind, message) = crate::messages::translate(kind, &message, strip_leading_comments(sql), self.session.database.as_deref(), mysql8);
+        Failed(kind, message)
+    }
+
+    /// Ends whatever the session has going on and forgets its settings.
+    async fn reset_session(&mut self) -> Result<(), Failed> {
+        if self.session.in_transaction {
+            self.executor.execute_sql_in_schema(None, "ROLLBACK").await?;
+        }
+        self.executor.execute_sql_in_schema(None, "SET TIME ZONE DEFAULT").await?;
+        self.executor.execute_sql_in_schema(None, "DISCARD TEMP").await?;
+        self.executor.execute_sql_in_schema(None, "SELECT pg_advisory_unlock_all()").await?;
+        self.executor.execute_sql_in_schema(None, "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE").await?;
+        let fresh = Session::new(self.session.connection_id, self.session.version.clone(), self.session.version_comment.clone());
+        let database = std::mem::replace(&mut self.session, fresh).database;
+        self.session.database = database;
+        self.prepared.clear();
+        Ok(())
+    }
+
+    async fn dispatch(&mut self, sql: &str, params: &[PgParam]) -> Result<Outcome, Failed> {
+        let sql = strip_leading_comments(sql).trim_end_matches(';').trim_end();
+        let sql = without_statement_variables(sql);
+        if let Some(killed) = parse_kill_connection_id(sql) {
+            kill_connection(killed);
+            return self.done();
+        }
+        match crate::show::answer(sql, &self.session) {
+            Some(crate::show::Answer::Done) => return self.done(),
+            Some(crate::show::Answer::Query(query)) => return Ok(Outcome::Rows(self.executor.execute_sql_in_schema(self.schema().as_deref(), &query).await?)),
+            None => {}
+        }
+        let mut words = sql.split_whitespace();
+        let first = first_word(sql);
+        let opens = transaction_state_change(sql) == Some(true);
+        if self.session.in_transaction && (opens || commits_implicitly(sql)) {
+            self.executor.execute_sql_in_schema(self.schema().as_deref(), "COMMIT").await?;
+            self.session.in_transaction = false;
+        }
+        if opens {
+            let begin = self.session.begin(sql);
+            self.executor.execute_sql_in_schema(self.schema().as_deref(), &begin).await?;
+            self.session.in_transaction = true;
+            self.session.row_count = 0;
+            return self.done();
+        }
+        let second = words.nth(1).map(str::to_ascii_uppercase).unwrap_or_default();
+        match (first.as_str(), second.as_str()) {
+            ("SET", _) => return self.set(sql["SET".len()..].trim_start(), params).await,
+            ("USE", _) => {
+                self.session.database = parse_database_name(&sql["USE".len()..]);
+                return self.done();
+            }
+            ("CREATE", "DATABASE" | "SCHEMA") => {
+                if let Some(name) = parse_database_name(after_words(sql, 2)) {
+                    self.executor.create_schema(&name).await?;
+                }
+                return self.done();
+            }
+            ("DROP", "DATABASE" | "SCHEMA") => {
+                if let Some(name) = parse_database_name(after_words(sql, 2)) {
+                    self.executor.drop_schema(&name).await?;
+                    if self.session.database.as_deref() == Some(name.as_str()) {
+                        self.session.database = None;
+                    }
+                }
+                return self.done();
+            }
+            // Dumps lock each table they restore. PostgreSQL's locks last until the
+            // end of a transaction, which would change what the statements after
+            // this one do, so these only have MySQL's implicit COMMIT.
+            ("LOCK", "TABLES" | "TABLE") | ("UNLOCK", _) => return self.done(),
+            ("DO", _) => {
+                self.run_translated(&format!("SELECT {}", &sql["DO".len()..]), params).await?;
+                return self.done();
+            }
+            ("SELECT", _) if contains_ignore_case(sql, "into") && sql.contains('@') => {
+                if let Some((query, names)) = split_into_variables(sql) {
+                    return self.select_into(&query, names, params).await;
+                }
+            }
+            ("PREPARE", _) => return self.prepare_from_sql(sql).await,
+            ("EXECUTE", _) => {
+                let statement = self.bind_sql_prepared(sql)?;
+                return Box::pin(self.process(&statement, &[])).await;
+            }
+            ("DEALLOCATE", _) | ("DROP", "PREPARE") => {
+                self.session.prepared.remove(&words.next().unwrap_or(sql.rsplit(' ').next().unwrap_or_default()).to_ascii_lowercase());
+                return self.done();
+            }
+            ("SHOW", _) if is_isolation_probe(sql) => {
+                let value = self.session.variable("transaction_isolation").unwrap_or_default();
+                return Ok(Outcome::Rows(text_result(&["Variable_name", "Value"], vec![vec!["transaction_isolation".to_string(), value]])));
+            }
+            _ => {}
+        }
+
+        let transaction_control = transaction_state_change(sql).is_some() || matches!(first.as_str(), "ROLLBACK" | "SAVEPOINT" | "RELEASE");
+        if !transaction_control && !commits_implicitly(sql) && !self.session.in_transaction && !self.session.is_on("autocommit") {
+            // With autocommit off, any statement opens a transaction.
+            let begin = self.session.begin("");
+            self.executor.execute_sql_in_schema(self.schema().as_deref(), &begin).await?;
+            self.session.in_transaction = true;
+        }
+
+        let mut result = self.run_translated(sql, params).await;
+        match transaction_state_change(sql) {
+            Some(true) => self.session.in_transaction = self.session.in_transaction || result.is_ok(),
+            // Even a failed COMMIT ends the transaction.
+            Some(false) => self.session.in_transaction = false,
+            None => {}
+        }
+        if let Ok(result) = &mut result {
+            if result.last_insert_id > 0 {
+                self.session.last_insert_id = result.last_insert_id;
+            }
+            if result.columns.is_empty() {
+                self.session.row_count = result.row_count as i64;
+            } else {
+                self.session.row_count = -1;
+                self.session.found_rows = result.rows.len() as u64;
+                if first == "SELECT" && contains_ignore_case(sql, "SQL_CALC_FOUND_ROWS") {
+                    self.session.found_rows = self.count_found_rows(sql, params).await.unwrap_or(self.session.found_rows);
+                }
+            }
+        }
+        let result = result?;
+        if result.columns.is_empty() {
+            let info = if first == "UPDATE" { format!("Rows matched: {0}  Changed: {0}  Warnings: 0", result.row_count) } else { String::new() };
+            return Ok(Outcome::Done(OkResponse {
+                info,
+                affected_rows: result.row_count,
+                last_insert_id: result.last_insert_id,
+                ..self.ok()
+            }));
+        }
+        Ok(Outcome::Rows(result))
+    }
+
+    async fn run_translated(&self, sql: &str, params: &[PgParam]) -> Result<QueryResult, Failed> {
+        let (mut postgres_sql, labels, relations) = self.translate(sql)?;
+        if !params.is_empty() {
+            postgres_sql = type_selected_params(&postgres_sql, params);
+        }
+        tracing::debug!("translated: {postgres_sql}");
+        let schema = self.schema();
+        self.executor.set_insert_modes(crate::executor::InsertModes { strict: self.session.strict(), zero_generates_key: self.session.zero_generates_key() });
+        let mut result = if params.is_empty() {
+            self.executor.execute_sql_in_schema(schema.as_deref(), &postgres_sql).await
+        } else {
+            self.executor.execute_prepared_sql_in_schema(schema.as_deref(), &postgres_sql, params).await
+        }
+        .inspect_err(|err| tracing::warn!("statement failed: `{postgres_sql}`: {err}"))?;
+        self.apply_labels(sql, &labels, &mut result.columns);
+        name_origins(&mut result.origins, &relations);
+        Ok(result)
+    }
+
+    fn translate(&self, sql: &str) -> Result<(String, Vec<ResultLabel>, Vec<(String, String)>), Failed> {
+        let expanded = self.session.expand(sql).map_err(|message| Failed(ErrorKind::ER_UNKNOWN_SYSTEM_VARIABLE, message))?;
+        let translated = translate_preparable_sql(expanded.as_deref().unwrap_or(sql), &self.translator_config())
+            .inspect_err(|err| tracing::warn!("translation failed for `{sql}`: {err}"))?;
+        let mut postgres_sql = rewrite_prepare_placeholders_for_postgres(&translated.translated_sql)?;
+        // With a filter, the query for the variables is wrapped in another.
+        if sql.trim_start().get(..4).is_some_and(|word| word.eq_ignore_ascii_case("show")) && postgres_sql.contains("WITH vars AS (") {
+            postgres_sql = self.session.fill_in_variables(&postgres_sql);
+        }
+        if !self.session.is_on("foreign_key_checks") && postgres_sql.starts_with("DROP TABLE") && !postgres_sql.contains(';') && !postgres_sql.ends_with("CASCADE") {
+            // With the checks off, a table can go while others still refer to it.
+            postgres_sql.push_str(" CASCADE");
+        }
+        Ok((postgres_sql, translated.labels, translated.relations))
+    }
+
+    /// Replaces PostgreSQL's column names with the ones MySQL would use.
+    fn apply_labels(&self, sql: &str, labels: &[ResultLabel], columns: &mut [String]) {
+        if let Some(database) = &self.session.database {
+            if columns.first().is_some_and(|c| c == "Tables_in_current_schema") {
+                columns[0] = format!("Tables_in_{database}");
+            }
+        }
+        let sources = if labels.contains(&ResultLabel::Source) { select_item_sources(sql) } else { Vec::new() };
+        let label = |idx: usize| match &labels[idx] {
+            ResultLabel::Named(name) => Some(name.clone()),
+            ResultLabel::Source if sources.len() == labels.len() => Some(expression_label(sources[idx])),
+            _ => None,
+        };
+        let wildcard = |label: &ResultLabel| *label == ResultLabel::Wildcard;
+        let leading = labels.iter().position(wildcard).unwrap_or(labels.len());
+        if labels.iter().any(wildcard) && contains_ignore_case(sql, "information_schema") {
+            // MySQL's names for these are upper case, and clients read them by name.
+            columns.iter_mut().for_each(|column| *column = column.to_ascii_uppercase());
+        }
+        for idx in 0..leading.min(columns.len()) {
+            if let Some(name) = label(idx) {
+                columns[idx] = name;
+            }
+        }
+        // Items after the last wildcard are counted from the end.
+        if let Some(last) = labels.iter().rposition(wildcard) {
+            for back in 1..labels.len() - last {
+                if let (Some(column), Some(name)) = (columns.len().checked_sub(back), label(labels.len() - back)) {
+                    columns[column] = name;
+                }
+            }
+        }
+    }
+
+    async fn count_found_rows(&self, sql: &str, params: &[PgParam]) -> Option<u64> {
+        // Placeholders in the dropped LIMIT are the last ones.
+        let expanded = self.session.expand(sql).ok()?;
+        let count = count_without_limit(expanded.as_deref().unwrap_or(sql))?;
+        let used = count_prepare_placeholders(&count).min(params.len());
+        let result = self.run_translated(&count, &params[..used]).await.ok()?;
+        result.rows.first()?.first()?.as_ref()?.to_lossy_string().parse().ok()
+    }
+
+    /// `SET`, for system and user variables alike.
+    /// `SELECT ... INTO @a, @b`
+    async fn select_into(&mut self, query: &str, names: Vec<String>, params: &[PgParam]) -> Result<Outcome, Failed> {
+        let result = self.run_translated(query, params).await?;
+        if result.rows.len() > 1 {
+            return Err(Failed(ErrorKind::ER_TOO_MANY_ROWS, "Result consisted of more than one row".to_string()));
+        }
+        if let Some(row) = result.rows.first() {
+            if row.len() != names.len() {
+                return Err(Failed(ErrorKind::ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT, "The used SELECT statements have a different number of columns".to_string()));
+            }
+            for ((name, value), kind) in names.into_iter().zip(row).zip(&result.column_kinds) {
+                self.session.user_variables.insert(name, sql_literal(value.as_ref().map(|v| v.to_lossy_string()), kind));
+            }
+        }
+        self.done()
+    }
+
+    async fn set(&mut self, body: &str, params: &[PgParam]) -> Result<Outcome, Failed> {
+        let body = inline_params(body, params);
+        for assignment in parse_set(&body) {
+            match assignment {
+                Assignment::User { name, value } => {
+                    let value = self.evaluate(value).await?;
+                    self.session.user_variables.insert(name, value);
+                }
+                Assignment::System { name, global, value } => {
+                    let value = match plain_value(value) {
+                        Some(value) => value.to_string(),
+                        None => literal_value(&self.evaluate(value).await?),
+                    };
+                    self.set_system_variable(name, global, &value).await?;
+                }
+                Assignment::Names { charset, collation } => self.set_names(charset, collation)?,
+                Assignment::Transaction { scope: None, modes } => {
+                    self.session.next_transaction = format!("{} {modes}", self.session.next_transaction);
+                }
+                Assignment::Transaction { scope: Some("GLOBAL"), .. } => {}
+                Assignment::Transaction { modes, .. } => {
+                    for mode in modes.split(',') {
+                        let words = mode.split_whitespace().map(str::to_ascii_uppercase).collect::<Vec<_>>();
+                        match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                            ["ISOLATION", "LEVEL", level @ ..] => self.session.set_variable("transaction_isolation", &level.join("-")),
+                            ["READ", access] => {
+                                self.session.set_variable("transaction_read_only", if *access == "ONLY" { "1" } else { "0" });
+                                // Also for statements outside of a transaction.
+                                let access = if *access == "ONLY" { "ONLY" } else { "WRITE" };
+                                self.executor.execute_sql_in_schema(None, &format!("SET SESSION CHARACTERISTICS AS TRANSACTION READ {access}")).await?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Assignment::Ignored => {}
+            }
+        }
+        self.done()
+    }
+
+    async fn set_system_variable(&mut self, name: &str, global: bool, value: &str) -> Result<(), Failed> {
+        let was_on = self.session.is_on(name);
+        if !global {
+            self.session.set_variable(name, value);
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "autocommit" if !was_on && self.session.is_on("autocommit") && self.session.in_transaction => {
+                // Turning autocommit back on commits what is pending.
+                self.executor.execute_sql_in_schema(self.schema().as_deref(), "COMMIT").await?;
+                self.session.in_transaction = false;
+            }
+            "time_zone" => {
+                let zone = match value {
+                    v if v.eq_ignore_ascii_case("SYSTEM") || v.eq_ignore_ascii_case("DEFAULT") => "DEFAULT".to_string(),
+                    // As a string, PostgreSQL reads an offset with the opposite sign.
+                    v if v.starts_with(['+', '-']) => format!("INTERVAL '{}' HOUR TO MINUTE", v.replace('\'', "")),
+                    v => format!("'{}'", v.replace('\'', "''")),
+                };
+                self.executor
+                    .execute_sql_in_schema(self.schema().as_deref(), &format!("SET TIME ZONE {zone}"))
+                    .await
+                    .map_err(|_| Failed(ErrorKind::ER_UNKNOWN_TIME_ZONE, format!("Unknown or incorrect time zone: '{value}'")))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn set_names(&mut self, name: &str, collation: Option<&str>) -> Result<(), Failed> {
+        let charset = if name.eq_ignore_ascii_case("DEFAULT") { "utf8mb4" } else { name };
+        let Some(charset) = Charset::named(charset) else {
+            return Err(Failed(ErrorKind::ER_UNKNOWN_CHARACTER_SET, format!("Unknown character set: '{name}'")));
+        };
+        let Some(collation) = collation_for(charset, collation) else {
+            return Err(Failed(ErrorKind::ER_COLLATION_CHARSET_MISMATCH, format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", collation.unwrap_or_default(), charset.name)));
+        };
+        self.session.set_names(charset, &collation);
+        Ok(())
+    }
+
+    fn modes(&self) -> crate::charset::Modes {
+        crate::charset::Modes { ansi_quotes: self.session.ansi_quotes(), no_backslash_escapes: self.session.no_backslash_escapes() }
+    }
+
+    /// The value of a MySQL expression, as a SQL literal.
+    async fn evaluate(&self, expr: &str) -> Result<String, Failed> {
+        if expr.parse::<i64>().is_ok() || expr.eq_ignore_ascii_case("NULL") {
+            return Ok(expr.to_string());
+        }
+        let result = self.run_translated(&format!("SELECT {expr}"), &[]).await?;
+        let value = result.rows.first().and_then(|row| row.first()).and_then(Option::as_ref);
+        Ok(match result.column_kinds.first() {
+            Some(kind) => sql_literal(value.map(|v| v.to_lossy_string()), kind),
+            None => "NULL".to_string(),
+        })
+    }
+
+    /// `PREPARE name FROM 'sql' | @variable`
+    async fn prepare_from_sql(&mut self, sql: &str) -> Result<Outcome, Failed> {
+        let rest = sql["PREPARE".len()..].trim_start();
+        let (name, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let source = rest.trim_start();
+        let source = source.get("FROM".len()..).filter(|_| first_word(source) == "FROM").unwrap_or_default().trim();
+        let text = match plain_value(source).filter(|_| source.starts_with(['\'', '"'])) {
+            Some(text) => {
+                let quote = &source[..1];
+                text.replace(&quote.repeat(2), quote)
+            }
+            None => self.session.with_escapes(&literal_value(&self.evaluate(source).await?)).into_owned(),
+        };
+        // An invalid statement is reported here, not when it is executed.
+        self.translate(&text)?;
+        self.session.prepared.insert(name.to_ascii_lowercase(), text);
+        self.done()
+    }
+
+    /// `EXECUTE name [USING @a, @b]`, with the variables put in place of the `?`s.
+    fn bind_sql_prepared(&self, sql: &str) -> Result<String, Failed> {
+        let mut words = sql.split_whitespace().skip(1);
+        let name = words.next().unwrap_or_default().to_ascii_lowercase();
+        let statement = self.session.prepared.get(&name).ok_or_else(|| {
+            Failed(ErrorKind::ER_UNKNOWN_STMT_HANDLER, format!("Unknown prepared statement handler ({name}) given to EXECUTE"))
+        })?;
+        let values = words
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split(',')
+            .map(|variable| variable.trim().trim_start_matches('@').to_ascii_lowercase())
+            .filter(|variable| !variable.is_empty())
+            .map(|variable| self.session.user_variables.get(&variable).cloned().unwrap_or_else(|| "NULL".to_string()))
+            .collect::<Vec<_>>();
+        if values.len() != count_prepare_placeholders(statement) {
+            return Err(Failed(ErrorKind::ER_WRONG_ARGUMENTS, "Incorrect arguments to EXECUTE".to_string()));
+        }
+        Ok(scan_prepare_placeholders(statement, |index| values.get(index - 1).cloned().unwrap_or_default()))
+    }
+
+    /// Result columns to announce when a statement is prepared.
+    async fn describe(&self, sql: &str) -> Vec<String> {
+        if !matches!(first_word(sql.trim_start_matches(['(', ' '])).as_str(), "SELECT" | "SHOW" | "DESC" | "DESCRIBE" | "WITH" | "EXPLAIN" | "CHECK" | "ANALYZE" | "OPTIMIZE" | "VALUES") {
+            return Vec::new();
+        }
+        if is_isolation_probe(sql) {
+            return vec!["Variable_name".to_string(), "Value".to_string()];
+        }
+        let Ok((postgres_sql, labels, _)) = self.translate(sql) else { return Vec::new() };
+        let known = !labels.is_empty() && !labels.contains(&ResultLabel::Wildcard);
+        let mut columns = if known {
+            vec![String::new(); labels.len()]
+        } else {
+            match self.executor.describe_prepared_sql_in_schema(self.schema().as_deref(), &postgres_sql).await {
+                Ok(columns) => columns,
+                Err(err) => {
+                    tracing::warn!("describe failed for `{postgres_sql}`: {err}");
+                    return Vec::new();
+                }
+            }
+        };
+        self.apply_labels(sql, &labels, &mut columns);
+        columns
+    }
+}
+
+/// Puts the aliases of the statement in place of the names of its tables.
+fn name_origins(origins: &mut [Option<crate::executor::Origin>], relations: &[(String, String)]) {
+    // A table joined to itself: once its columns repeat, they are the next alias's.
+    let mut seen: HashMap<String, (usize, HashSet<i16>)> = HashMap::new();
+    for origin in origins.iter_mut().flatten() {
+        let aliases = relations.iter().filter(|(_, name)| name.eq_ignore_ascii_case(&origin.table)).map(|(alias, _)| alias).collect::<Vec<_>>();
+        let (nth, numbers) = seen.entry(origin.table.clone()).or_default();
+        if !numbers.insert(origin.number) && *nth + 1 < aliases.len() {
+            *nth += 1;
+            *numbers = HashSet::from([origin.number]);
+        }
+        if let Some(alias) = aliases.get(*nth) {
+            origin.table = alias.to_string();
+        }
+    }
+}
+
+/// Bound parameters as literals, for statements handled without PostgreSQL.
+fn inline_params(sql: &str, params: &[PgParam]) -> String {
+    if params.is_empty() {
+        return sql.to_string();
+    }
+    scan_prepare_placeholders(sql, |index| match params.get(index - 1) {
+        // Strings arrive as bytes, so this is a number or a date.
+        Some(PgParam::Text(value)) if value.parse::<f64>().is_ok() => value.clone(),
+        Some(PgParam::Text(value)) => quote_literal(value),
+        Some(PgParam::Bytes(value)) => quote_literal(&String::from_utf8_lossy(value)),
+        _ => "NULL".to_string(),
+    })
+}
+
+/// The value behind a literal produced by [`quote_literal`] or a number.
+fn literal_value(literal: &str) -> String {
+    match literal.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')) {
+        Some(inner) => inner.replace("''", "'").replace("\\\\", "\\"),
+        None => literal.to_string(),
+    }
+}
+
+/// Clients put tracing comments in front of a statement. `/*! ... */` is not one: it
+/// holds SQL that MySQL runs.
+fn strip_leading_comments(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    while !rest.is_empty() && !rest.starts_with("/*!") && !rest.starts_with("/*M!") && rest.starts_with(['/', '-', '#']) {
+        match skip_opaque(rest, 0) {
+            Some(end) if end < rest.len() => rest = rest[end..].trim_start(),
+            _ => break,
+        }
+    }
+    rest
+}
+
+/// `sql` without its first `count` words.
+fn after_words(sql: &str, count: usize) -> &str {
+    (0..count).fold(sql.trim_start(), |rest, _| rest.find(char::is_whitespace).map_or("", |end| rest[end..].trim_start()))
+}
+
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// The statement in `SET STATEMENT max_statement_time=60 FOR SELECT …`. The variables
+/// are limits and optimizer settings, which do not change its result.
+fn without_statement_variables(sql: &str) -> &str {
+    let mut words = sql.split_whitespace();
+    if !(words.next().is_some_and(|w| w.eq_ignore_ascii_case("SET")) && words.next().is_some_and(|w| w.eq_ignore_ascii_case("STATEMENT"))) {
+        return sql;
+    }
+    let mut i = 0;
+    while i < sql.len() {
+        if let Some(end) = skip_opaque(sql, i) {
+            i = end;
+            continue;
+        }
+        let bytes = sql.as_bytes();
+        if bytes[i].is_ascii_whitespace() && bytes[i + 1..].get(..3).is_some_and(|w| w.eq_ignore_ascii_case(b"FOR")) && bytes.get(i + 4).is_some_and(u8::is_ascii_whitespace) {
+            return sql[i + 4..].trim_start();
+        }
+        i += 1;
+    }
+    sql
+}
+
+/// Statements that end the transaction before they run: DDL, for the most part.
+fn commits_implicitly(sql: &str) -> bool {
+    let words = sql.split_whitespace().take(3).map(str::to_ascii_uppercase).collect::<Vec<_>>();
+    match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["CREATE" | "DROP", "TEMPORARY" | "PREPARE", ..] => false,
+        ["CREATE" | "DROP" | "ALTER" | "RENAME" | "TRUNCATE" | "GRANT" | "REVOKE" | "ANALYZE" | "OPTIMIZE" | "REPAIR", _, ..] => true,
+        ["LOCK", "TABLE" | "TABLES", ..] => true,
+        _ => false,
+    }
+}
+
+fn is_isolation_probe(sql: &str) -> bool {
+    let normalized = sql.trim().trim_end_matches(';');
+    normalized.eq_ignore_ascii_case("SHOW GLOBAL VARIABLES LIKE 'T%_ISOLATION'") || normalized.eq_ignore_ascii_case("SHOW VARIABLES LIKE 'T%_ISOLATION'")
+}
+
+fn text_result(columns: &[&str], rows: Vec<Vec<String>>) -> QueryResult {
+    QueryResult {
+        columns: columns.iter().map(|c| c.to_string()).collect(),
+        column_kinds: vec![ColumnKind::Text; columns.len()],
+        decimals: Vec::new(),
+        origins: Vec::new(),
+        row_count: rows.len() as u64,
+        rows: rows.into_iter().map(|row| row.into_iter().map(|v| Some(FieldValue::from_text(v))).collect()).collect(),
+        last_insert_id: 0,
+    }
 }
 
 #[async_trait]
@@ -233,22 +813,42 @@ where
     }
 
     fn connect_id(&self) -> u32 {
-        self.connection_id
+        self.session.connection_id
     }
 
+    fn on_collation(&mut self, collation: u16) {
+        if let Some(charset) = Charset::of_collation(collation) {
+            self.session.set_names(charset, Charset::collation_name(collation).unwrap_or(charset.default_collation()));
+        }
+    }
 
+    fn decode_statement(&self, sql: &[u8]) -> Result<String, String> {
+        self.session.client_charset().decode_statement(sql, self.modes())
+    }
+
+    fn on_capabilities(&mut self, capabilities: opensrv_mysql::CapabilityFlags) {
+        self.multi_statements = capabilities.contains(opensrv_mysql::CapabilityFlags::CLIENT_MULTI_STATEMENTS);
+    }
+
+    async fn on_reset_connection<'a>(&'a mut self, database: Option<&'a str>) -> Result<OkResponse, Self::Error>
+    where
+        W: 'async_trait,
+    {
+        if let Err(Failed(_, message)) = self.reset_session().await {
+            return Err(MySqlServerError::Io(io::Error::other(message)));
+        }
+        if let Some(database) = database {
+            self.session.database = Some(database.to_string());
+        }
+        Ok(self.ok())
+    }
 
     async fn on_init<'a>(
         &'a mut self,
         schema: &'a str,
         writer: InitWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        self.current_db = if schema.trim().is_empty() {
-            None
-        } else {
-            Some(schema.trim().to_string())
-        };
-        set_default_database_name(self.current_db.as_deref());
+        self.session.database = Some(schema.trim().to_string()).filter(|s| !s.is_empty());
         writer.ok().await?;
         Ok(())
     }
@@ -259,126 +859,24 @@ where
         info: StatementMetaWriter<'a, W>,
     ) -> Result<(), Self::Error> {
         tracing::info!("mysql prepare: {}", query);
-        let param_count = count_prepare_placeholders(query);
-        let is_compat_noop = is_compat_noop_query(query);
-
-        if let Some((columns, rows)) = dynamic_canned_response_for_query(
-            self.connection_id,
-            self.current_db.as_deref(),
-            &self.session_collation,
-            &self.session_sql_mode,
-            &self.transaction_isolation,
-            self.last_insert_id,
-            query,
-        ) {
-            let statement_id = self.next_statement_id;
-            self.next_statement_id += 1;
-            self.prepared.insert(
-                statement_id,
-                PreparedStatement {
-                    original_sql: query.to_string(),
-                    postgres_sql: String::new(),
-                    params: Vec::new(),
-                    columns: columns.iter().map(|name| make_string_column(name)).collect(),
-                    canned_rows: Some((columns, rows)),
-                },
-            );
-
-            let params: Vec<&Column> = Vec::new();
-            let columns: Vec<&Column> = self.prepared[&statement_id].columns.iter().collect();
-            info.reply(statement_id, params, columns).await?;
-            return Ok(());
-        }
-
-        if is_compat_noop {
-            let statement_id = self.next_statement_id;
-            self.next_statement_id += 1;
-            let params = (0..param_count)
-                .map(|idx| make_param_column(idx + 1))
-                .collect::<Vec<_>>();
-            self.prepared.insert(
-                statement_id,
-                PreparedStatement {
-                    original_sql: query.to_string(),
-                    postgres_sql: String::new(),
-                    params,
-                    columns: Vec::new(),
-                    canned_rows: None,
-                },
-            );
-
-            let params: Vec<&Column> = self.prepared[&statement_id].params.iter().collect();
-            let columns: Vec<&Column> = Vec::new();
-            tracing::info!(
-                "mysql prepare metadata stmt_id={} params={} columns=0 (compat noop)",
-                statement_id,
-                params.len()
-            );
-            info.reply(statement_id, params, columns).await?;
-            return Ok(());
-        }
-
-        let session_cfg = translator_config_for_session(&self.config.translator, &self.session_sql_mode);
-        let translated = match translate_preparable_sql(query, &session_cfg) {
-            Ok(result) => result.translated_sql,
-            Err(err) => {
-                tracing::warn!("mysql prepare translation failed for `{}`: {}", query, err);
-                info.error(ErrorKind::ER_PARSE_ERROR, err.to_string().as_bytes()).await?;
+        let sql = strip_leading_comments(&self.session.with_escapes(query)).to_string();
+        let first = first_word(&sql);
+        let handled_here = matches!(first.as_str(), "SET" | "USE" | "DO" | "PREPARE" | "EXECUTE" | "DEALLOCATE" | "KILL")
+            || (matches!(first.as_str(), "CREATE" | "DROP") && parse_database_statement(&sql));
+        if !handled_here {
+            if let Err(Failed(kind, message)) = self.translate(&sql).map_err(|failed| self.in_mysql_words(failed, &sql)) {
+                info.error(kind, message.as_bytes()).await?;
                 return Ok(());
             }
-        };
-        let postgres_sql = rewrite_prepare_placeholders_for_postgres(&translated)?;
-        tracing::info!("mysql prepare translated: {}", postgres_sql);
-        let canned_rows = canned_response_for_query(query);
+        }
+        let columns = self.describe(&sql).await.iter().map(|name| make_string_column(name)).collect::<Vec<_>>();
+        let param_count = count_prepare_placeholders(&sql);
+        let params = (0..param_count).map(|idx| make_param_column(idx + 1)).collect::<Vec<_>>();
+
         let statement_id = self.next_statement_id;
         self.next_statement_id += 1;
-        let params = (0..param_count)
-            .map(|idx| make_param_column(idx + 1))
-            .collect::<Vec<_>>();
-        let inferred_columns = infer_prepare_result_columns(query, &postgres_sql);
-        let column_names = if inferred_columns.is_empty() || inferred_columns.iter().any(|name| name == "*") {
-            match self
-                .executor
-                .describe_prepared_sql_in_schema(active_schema_name(self.current_db.as_deref()), &postgres_sql)
-                .await
-            {
-                Ok(described) => described,
-                Err(err) => {
-                    tracing::warn!(
-                        "mysql prepare describe failed for `{}`: {}",
-                        postgres_sql,
-                        err
-                    );
-                    inferred_columns
-                }
-            }
-        } else {
-            inferred_columns
-        };
-        let columns = column_names
-            .into_iter()
-            .map(|name| make_string_column(&name))
-            .collect::<Vec<_>>();
-        tracing::info!(
-            "mysql prepare metadata stmt_id={} params={} columns={}",
-            statement_id,
-            params.len(),
-            columns.len()
-        );
-        self.prepared.insert(
-            statement_id,
-            PreparedStatement {
-                original_sql: query.to_string(),
-                postgres_sql,
-                params,
-                columns,
-                canned_rows,
-            },
-        );
-
-        let params: Vec<&Column> = self.prepared[&statement_id].params.iter().collect();
-        let columns: Vec<&Column> = self.prepared[&statement_id].columns.iter().collect();
-        info.reply(statement_id, params, columns).await?;
+        self.prepared.insert(statement_id, PreparedStatement { sql, param_count });
+        info.reply(statement_id, &params, &columns).await?;
         Ok(())
     }
 
@@ -388,126 +886,30 @@ where
         params: ParamParser<'a>,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        abort_if_connection_killed(self.connection_id)?;
+        abort_if_connection_killed(self.session.connection_id)?;
         let Some(statement) = self.prepared.get(&id) else {
             results
                 .error(ErrorKind::ER_UNKNOWN_STMT_HANDLER, b"unknown prepared statement id")
                 .await?;
             return Ok(());
         };
-        let original_sql = statement.original_sql.clone();
-        let postgres_sql = statement.postgres_sql.clone();
-        let params_len = statement.params.len();
-        let statement_columns = statement.columns.clone();
-        let canned_rows = statement.canned_rows.clone();
-        tracing::info!("mysql execute stmt_id={id}");
-
-        if let Some((columns, rows)) = &canned_rows {
-            return write_canned_result(results, columns, rows).await;
-        }
-
-        if let Some(open) = transaction_state_change(&original_sql) {
-            self.in_transaction = open;
-        }
-
-        if postgres_sql.is_empty() {
-            // SilverStripe (and others) set the mode with `SET sql_mode = ?`,
-            // so the value arrives as a bound parameter rather than inline.
-            if is_set_sql_mode_query(&original_sql.trim().to_ascii_uppercase())
-                && original_sql.contains('?')
-            {
-                if let Ok(decoded) = decode_mysql_params(params) {
-                    // Clients bind this as either a text or a binary string.
-                    let value = match decoded.first() {
-                        Some(PgParam::Text(value)) => Some(value.clone()),
-                        Some(PgParam::Bytes(bytes)) => String::from_utf8(bytes.clone()).ok(),
-                        _ => None,
-                    };
-                    if let Some(value) = value {
-                        self.session_sql_mode = value;
-                    }
-                }
-                results.completed(ok_response(self.in_transaction)).await?;
+        let sql = statement.sql.clone();
+        let param_count = statement.param_count;
+        tracing::info!("mysql execute stmt_id={id}: {sql}");
+        let bound = match decode_mysql_params(params, self.session.client_charset()) {
+            Ok(bound) if bound.len() == param_count => bound,
+            Ok(bound) => {
+                let message = format!("prepared statement parameter count mismatch: expected {param_count}, got {}", bound.len());
+                results.error(ErrorKind::ER_PARSE_ERROR, message.as_bytes()).await?;
                 return Ok(());
             }
-            match handle_mysql_session_query(self, &original_sql) {
-                Ok(Some(response)) => {
-                    results.completed(response).await?;
-                    return Ok(());
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    let msg = err.to_string();
-                    results.error(mysql_error_kind_for_message(&msg), msg.as_bytes()).await?;
-                    return Ok(());
-                }
-            }
-            if is_compat_noop_query(&original_sql) {
-                results.completed(ok_response(self.in_transaction)).await?;
-                return Ok(());
-            }
-        }
-
-        let bound_params = match decode_mysql_params(params) {
-            Ok(params) => params,
             Err(err) => {
-                tracing::warn!("mysql execute bind decode failed for stmt_id={id}: {}", err);
                 results.error(ErrorKind::ER_PARSE_ERROR, err.to_string().as_bytes()).await?;
                 return Ok(());
             }
         };
-        if params_len != bound_params.len() {
-            let msg = format!(
-                "prepared statement parameter count mismatch: expected {}, got {}",
-                params_len,
-                bound_params.len()
-            );
-            results.error(ErrorKind::ER_PARSE_ERROR, msg.as_bytes()).await?;
-            return Ok(());
-        }
-        tracing::info!("mysql execute postgres_sql: {}", postgres_sql);
-
-        let execution = if bound_params.is_empty() && postgres_sql.contains(';') {
-            execute_multi_statement_sql(
-                self.executor.as_ref(),
-                active_schema_name(self.current_db.as_deref()),
-                &postgres_sql,
-            )
-            .await
-        } else {
-            self.executor
-                .execute_prepared_sql_in_schema(
-                    active_schema_name(self.current_db.as_deref()),
-                    &postgres_sql,
-                    &bound_params,
-                )
-                .await
-        };
-
-        match execution {
-            Ok(mut query_result) => {
-                if query_result.last_insert_id > 0 {
-                    self.last_insert_id = query_result.last_insert_id;
-                }
-                if !statement_columns.is_empty() && !query_result.columns.is_empty() {
-                    query_result.columns = statement_columns
-                        .iter()
-                        .map(|column| column.column.clone())
-                        .collect();
-                }
-                write_query_result(results, query_result, self.in_transaction).await
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "mysql execute failed stmt_id={id} sql=`{}`: {}",
-                    postgres_sql,
-                    err
-                );
-                let msg = err.to_string();
-                results.error(mysql_error_kind_for_message(&msg), msg.as_bytes()).await?;
-                Ok(())
-            }
-        }
+        let outcome = self.process(&sql, &bound).await;
+        self.reply(results, outcome).await
     }
 
     async fn on_close<'a>(&'a mut self, stmt: u32)
@@ -521,10 +923,7 @@ where
     where
         W: 'async_trait,
     {
-        Ok(OkResponse {
-            last_insert_id: self.last_insert_id,
-            ..Default::default()
-        })
+        Ok(self.ok())
     }
 
     async fn on_query<'a>(
@@ -532,102 +931,38 @@ where
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        abort_if_connection_killed(self.connection_id)?;
-        let trimmed = query.trim();
-        tracing::info!("mysql query: {}", trimmed);
-
-        if let Some(killed_id) = parse_kill_connection_id(trimmed) {
-            kill_connection(killed_id);
-            results.completed(ok_response(self.in_transaction)).await?;
-            return Ok(());
+        abort_if_connection_killed(self.session.connection_id)?;
+        tracing::info!("mysql query: {}", query.trim());
+        let query = self.session.with_escapes(query);
+        let query = query.as_ref();
+        let statements = split_statements(query);
+        if statements.len() < 2 {
+            let outcome = self.process(query, &[]).await;
+            return self.reply(results, outcome).await;
         }
-
-        if let Some((columns, rows)) = dynamic_canned_response_for_query(
-            self.connection_id,
-            self.current_db.as_deref(),
-            &self.session_collation,
-            &self.session_sql_mode,
-            &self.transaction_isolation,
-            self.last_insert_id,
-            trimmed,
-        ) {
-            write_canned_result(results, &columns, &rows).await?;
-            return Ok(());
+        // Running a second statement for a client that never asked for the ability
+        // would turn any flaw in how it quotes into a way to append one.
+        if !self.multi_statements {
+            let near: String = statements[1].chars().take(80).collect();
+            let message = format!("You have an error in your SQL syntax; several statements at once were not enabled by the client, near '{near}'");
+            return self.reply(results, Err(Failed(ErrorKind::ER_PARSE_ERROR, message))).await;
         }
-
-        match handle_mysql_session_query(self, trimmed) {
-            Ok(Some(response)) => {
-                results.completed(response).await?;
-                return Ok(());
+        let mut results = results;
+        for (idx, statement) in statements.iter().enumerate() {
+            let outcome = self.process(statement, &[]).await;
+            if outcome.is_err() || idx + 1 == statements.len() {
+                return self.reply(results, outcome).await;
             }
-            Ok(None) => {}
-            Err(err) => {
-                let msg = err.to_string();
-                results.error(mysql_error_kind_for_message(&msg), msg.as_bytes()).await?;
-                return Ok(());
-            }
+            results.set_status(self.ok().status_flags);
+            let charset = self.session.results_charset();
+            results.set_charset(charset.id);
+            results = match outcome {
+                Ok(Outcome::Done(ok)) => results.complete_one(ok).await?,
+                Ok(Outcome::Rows(result)) => write_rows(results, result, charset).await?,
+                Err(_) => unreachable!("handled above"),
+            };
         }
-
-        if is_compat_noop_query(trimmed) {
-            if let Some(database_name) = parse_create_database_name(trimmed) {
-                self.executor.create_schema(&database_name).await?;
-                self.current_db = Some(database_name.clone());
-                set_default_database_name(Some(&database_name));
-                results.completed(ok_response(self.in_transaction)).await?;
-                return Ok(());
-            }
-            if let Some(database_name) = parse_drop_database_name(trimmed) {
-                self.executor.drop_schema(&database_name).await?;
-                if self.current_db.as_deref() == Some(database_name.as_str()) {
-                    self.current_db = None;
-                }
-                clear_default_database_name_if_matches(&database_name);
-                results.completed(ok_response(self.in_transaction)).await?;
-                return Ok(());
-            }
-            results.completed(ok_response(self.in_transaction)).await?;
-            return Ok(());
-        }
-
-        if let Some((columns, rows)) = canned_response_for_query(trimmed) {
-            write_canned_result(results, &columns, &rows).await?;
-            return Ok(());
-        }
-
-        if let Some(open) = transaction_state_change(trimmed) {
-            self.in_transaction = open;
-        }
-
-        let session_cfg = translator_config_for_session(&self.config.translator, &self.session_sql_mode);
-        let translated = match translate_sql(trimmed, &session_cfg) {
-            Ok(result) => result.translated_sql,
-            Err(err) => {
-                tracing::warn!("mysql query translation failed for `{}`: {}", trimmed, err);
-                let msg = err.to_string();
-                results.error(ErrorKind::ER_PARSE_ERROR, msg.as_bytes()).await?;
-                return Ok(());
-            }
-        };
-        tracing::info!("mysql query translated: {}", translated);
-
-        match self
-            .executor
-            .execute_sql_in_schema(active_schema_name(self.current_db.as_deref()), &translated)
-            .await
-        {
-            Ok(query_result) => {
-                if query_result.last_insert_id > 0 {
-                    self.last_insert_id = query_result.last_insert_id;
-                }
-                write_query_result(results, query_result, self.in_transaction).await
-            }
-            Err(err) => {
-                tracing::warn!("mysql query execution failed for `{}`: {}", translated, err);
-                let msg = err.to_string();
-                results.error(mysql_error_kind_for_message(&msg), msg.as_bytes()).await?;
-                Ok(())
-            }
-        }
+        Ok(())
     }
 
     async fn on_query_bytes<'a>(
@@ -635,7 +970,7 @@ where
         query: &'a [u8],
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        match normalize_mysql_query_bytes(query) {
+        match self.session.client_charset().decode_statement(query, self.modes()) {
             Ok(query) => self.on_query(&query, results).await,
             Err(err) => {
                 tracing::warn!("mysql query byte decoding failed: {}", err);
@@ -648,46 +983,66 @@ where
     }
 }
 
-async fn execute_multi_statement_sql(
-    executor: &dyn PostgresExecutor,
-    schema: Option<&str>,
-    sql: &str,
-) -> Result<QueryResult, MiddlewareError> {
-    let mut total_row_count = 0u64;
-
-    for statement in sql.split(';').map(str::trim).filter(|part| !part.is_empty()) {
-        let result = executor.execute_sql_in_schema(schema, statement).await?;
-        total_row_count += result.row_count;
+impl MySqlBackend {
+    async fn reply<W>(&self, mut results: QueryResultWriter<'_, W>, outcome: Result<Outcome, Failed>) -> Result<(), MySqlServerError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        results.set_status(self.ok().status_flags);
+        let charset = self.session.results_charset();
+        results.set_charset(charset.id);
+        match outcome {
+            Ok(Outcome::Done(ok)) => results.completed(ok).await?,
+            Ok(Outcome::Rows(result)) => write_query_result(results, result, charset).await?,
+            Err(Failed(kind, message)) => results.error(kind, &charset.encode(&message)[..]).await?,
+        }
+        Ok(())
     }
+}
 
-    Ok(QueryResult {
-        columns: Vec::new(),
-        column_kinds: Vec::new(),
-        rows: Vec::new(),
-        row_count: total_row_count,
-        last_insert_id: 0,
-    })
+/// Splits `SELECT 1; SELECT 2`, but not the body of a stored program.
+fn split_statements(sql: &str) -> Vec<&str> {
+    let head: Vec<String> = sql.split_whitespace().take(8).map(str::to_ascii_uppercase).collect();
+    if head.first().is_some_and(|word| word == "CREATE") && head.iter().any(|word| matches!(word.as_str(), "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT")) {
+        return vec![sql];
+    }
+    let (mut statements, mut from, mut i) = (Vec::new(), 0, 0);
+    while i < sql.len() {
+        if let Some(end) = skip_opaque(sql, i) {
+            i = end;
+            continue;
+        }
+        if sql.as_bytes()[i] == b';' {
+            statements.push(&sql[from..i]);
+            from = i + 1;
+        }
+        i += 1;
+    }
+    statements.push(&sql[from..]);
+    statements.retain(|statement| !strip_leading_comments(statement).trim().is_empty());
+    statements
 }
 
 async fn write_query_result<W>(
     results: QueryResultWriter<'_, W>,
     query_result: QueryResult,
-    in_transaction: bool,
+    charset: Charset,
 ) -> Result<(), MySqlServerError>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    if query_result.columns.is_empty() {
-        results
-            .completed(OkResponse {
-                affected_rows: query_result.row_count,
-                last_insert_id: query_result.last_insert_id,
-                ..ok_response(in_transaction)
-            })
-            .await?;
-        return Ok(());
-    }
+    write_rows(results, query_result, charset).await?.no_more_results().await?;
+    Ok(())
+}
 
+async fn write_rows<'a, W>(
+    results: QueryResultWriter<'a, W>,
+    query_result: QueryResult,
+    charset: Charset,
+) -> Result<QueryResultWriter<'a, W>, MySqlServerError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     // Report the real column type where it is known. A client in a language
     // where "0" is truthy - JavaScript, unlike PHP - reads a boolean or integer
     // column wrongly if everything is announced as a string.
@@ -698,6 +1053,17 @@ where
         .map(|(idx, name)| match query_result.column_kinds.get(idx) {
             Some(kind) => make_column(name, mysql_column_type(*kind)),
             None => make_string_column(name),
+        })
+        .enumerate()
+        .map(|(idx, mut column)| {
+            column.decimals = query_result.decimals.get(idx).copied().unwrap_or(0);
+            if let Some(Some(origin)) = query_result.origins.get(idx) {
+                column.table = origin.table.clone();
+            }
+            if !charset.is_utf8() {
+                column.encoded_name = Some(charset.encode(&column.column));
+            }
+            column
         })
         .collect::<Vec<_>>();
 
@@ -713,40 +1079,30 @@ where
             // Everything else goes out as bytes, because a BLOB may hold binary
             // that is not valid UTF-8 and the text protocol transmits it verbatim.
             match query_result.column_kinds.get(idx) {
-                Some(ColumnKind::Tiny | ColumnKind::Int | ColumnKind::BigInt) => {
-                    match value.to_lossy_string().parse::<i64>() {
-                        Ok(number) => writer.write_col(number)?,
-                        Err(_) => writer.write_col(value.as_bytes())?,
+                Some(ColumnKind::Bool | ColumnKind::Short | ColumnKind::Int | ColumnKind::BigInt) => {
+                    let text = value.to_lossy_string();
+                    match (columns[idx].coltype, text.parse::<i64>()) {
+                        (ColumnType::MYSQL_TYPE_SHORT, Ok(number)) => writer.write_col(number as i16)?,
+                        (ColumnType::MYSQL_TYPE_LONG, Ok(number)) => writer.write_col(number as i32)?,
+                        (_, Ok(number)) => writer.write_col(number)?,
+                        (_, Err(_)) => writer.write_col(value.as_bytes())?,
                     }
                 }
                 Some(ColumnKind::Double) => match value.to_lossy_string().parse::<f64>() {
                     Ok(number) => writer.write_col(number)?,
                     Err(_) => writer.write_col(value.as_bytes())?,
                 },
-                _ => writer.write_col(value.as_bytes())?,
+                Some(ColumnKind::Blob) => writer.write_col(value.as_bytes())?,
+                _ if charset.is_utf8() => writer.write_col(value.as_bytes())?,
+                _ => match std::str::from_utf8(value.as_bytes()) {
+                    Ok(text) => writer.write_col(&charset.encode(text)[..])?,
+                    Err(_) => writer.write_col(value.as_bytes())?,
+                },
             }
         }
         writer.end_row().await?;
     }
-    writer.finish().await?;
-    Ok(())
-}
-
-async fn write_canned_result<W>(
-    results: QueryResultWriter<'_, W>,
-    columns: &[String],
-    rows: &[Vec<String>],
-) -> Result<(), MySqlServerError>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    let columns = columns.iter().map(|name| make_string_column(name)).collect::<Vec<_>>();
-    let mut writer = results.start(&columns).await?;
-    for row in rows {
-        writer.write_row(row.clone()).await?;
-    }
-    writer.finish().await?;
-    Ok(())
+    Ok(writer.finish_one().await?)
 }
 
 fn make_string_column(name: &str) -> Column {
@@ -755,10 +1111,12 @@ fn make_string_column(name: &str) -> Column {
 
 fn make_column(name: &str, coltype: ColumnType) -> Column {
     Column {
-        table: "result".to_string(),
+        table: String::new(),
         column: name.to_string(),
+        encoded_name: None,
+        decimals: 0,
         coltype,
-        colflags: ColumnFlags::empty(),
+        colflags: if coltype == ColumnType::MYSQL_TYPE_BLOB { ColumnFlags::BLOB_FLAG | ColumnFlags::BINARY_FLAG } else { ColumnFlags::empty() },
     }
 }
 
@@ -773,21 +1131,19 @@ fn mysql_column_type(kind: ColumnKind) -> ColumnType {
         // one integer type keeps that mapping unambiguous. Clients read it as a
         // number either way, which is the point - a string "0" is truthy in
         // JavaScript, a numeric 0 is not.
-        ColumnKind::Tiny | ColumnKind::Int | ColumnKind::BigInt => {
-            ColumnType::MYSQL_TYPE_LONGLONG
-        }
+        ColumnKind::Short => ColumnType::MYSQL_TYPE_SHORT,
+        ColumnKind::Bool | ColumnKind::Int => ColumnType::MYSQL_TYPE_LONG,
+        ColumnKind::BigInt => ColumnType::MYSQL_TYPE_LONGLONG,
         ColumnKind::Double => ColumnType::MYSQL_TYPE_DOUBLE,
-        // Temporal, decimal and binary columns stay strings. The protocol writer
-        // would demand a matching Rust value (a chrono date for DATETIME, for
-        // instance) and these are already carried as text; announcing a type
-        // without encoding to match it fails the connection. Numbers are the case
-        // that actually matters, because a string "0" is truthy in JavaScript.
-        ColumnKind::Decimal
-        | ColumnKind::DateTime
-        | ColumnKind::Date
-        | ColumnKind::Time
-        | ColumnKind::Blob
-        | ColumnKind::Text => ColumnType::MYSQL_TYPE_VAR_STRING,
+        // Clients turn these into their own types: dates, exact decimals, bytes. The
+        // writer takes the text and encodes it for the binary protocol where needed.
+        ColumnKind::Decimal => ColumnType::MYSQL_TYPE_NEWDECIMAL,
+        ColumnKind::DateTime => ColumnType::MYSQL_TYPE_DATETIME,
+        ColumnKind::Date => ColumnType::MYSQL_TYPE_DATE,
+        ColumnKind::Time => ColumnType::MYSQL_TYPE_TIME,
+        ColumnKind::Blob => ColumnType::MYSQL_TYPE_BLOB,
+        ColumnKind::Json => ColumnType::MYSQL_TYPE_JSON,
+        ColumnKind::Text => ColumnType::MYSQL_TYPE_VAR_STRING,
     }
 }
 
@@ -795,289 +1151,11 @@ fn make_param_column(index: usize) -> Column {
     Column {
         table: "".to_string(),
         column: format!("p{index}"),
+        encoded_name: None,
+        decimals: 0,
         coltype: ColumnType::MYSQL_TYPE_VAR_STRING,
         colflags: ColumnFlags::empty(),
     }
-}
-
-fn infer_result_columns(query: &str) -> Vec<String> {
-    infer_result_columns_with(query, parse_mysql_sql)
-}
-
-/// Column names for SQL that is already in PostgreSQL form.
-fn infer_result_columns_postgres(query: &str) -> Vec<String> {
-    infer_result_columns_with(query, parse_postgres_sql)
-}
-
-fn infer_result_columns_with(
-    query: &str,
-    parse: fn(&str) -> Result<Vec<Statement>, MiddlewareError>,
-) -> Vec<String> {
-    let Ok(statements) = parse(query) else {
-        return Vec::new();
-    };
-    let Some(statement) = statements.first() else {
-        return Vec::new();
-    };
-
-    match statement {
-        Statement::Query(query) => infer_query_result_columns(query),
-        _ => Vec::new(),
-    }
-}
-
-fn infer_prepare_result_columns(original_sql: &str, translated_sql: &str) -> Vec<String> {
-    if let Some(columns) = compat_prepare_columns_for_query(original_sql) {
-        return columns;
-    }
-
-    let columns = infer_result_columns(original_sql);
-    if !columns.is_empty() {
-        return columns.iter().map(|name| unqualify_column_label(name)).collect();
-    }
-
-    let translated_columns = infer_result_columns_postgres(translated_sql);
-    if translated_columns.iter().any(|name| name == "*") {
-        Vec::new()
-    } else {
-        translated_columns
-            .iter()
-            .map(|name| unqualify_column_label(name))
-            .collect()
-    }
-}
-
-/// MySQL labels a result column with the bare column name, never with the
-/// table qualifier or the quotes around it, so `"SiteTree"."ClassName"` has to
-/// come back as `ClassName`. Anything that is not a plain qualified identifier
-/// (a function call, an arithmetic expression) is left exactly as it is.
-fn unqualify_column_label(name: &str) -> String {
-    static QUALIFIED: OnceLock<Regex> = OnceLock::new();
-    let pattern = QUALIFIED.get_or_init(|| {
-        Regex::new(
-            r#"(?x)^
-            (?: "[^"]+" | `[^`]+` | [A-Za-z_][A-Za-z0-9_$]* )
-            (?: \s*\.\s* (?: "[^"]+" | `[^`]+` | [A-Za-z_][A-Za-z0-9_$]* ) )*
-            $"#,
-        )
-        .expect("valid qualified identifier regex")
-    });
-
-    if !pattern.is_match(name) {
-        return name.to_string();
-    }
-
-    let last = name.rsplit('.').next().unwrap_or(name).trim();
-    last.trim_matches('"').trim_matches('`').to_string()
-}
-
-fn compat_prepare_columns_for_query(query: &str) -> Option<Vec<String>> {
-    let normalized = query.trim().to_ascii_uppercase();
-
-    if normalized.starts_with("SHOW VARIABLES") || normalized.starts_with("SHOW STATUS") {
-        return Some(vec!["Variable_name".to_string(), "Value".to_string()]);
-    }
-
-    if normalized.starts_with("SHOW CHARACTER SET") {
-        return Some(vec![
-            "Charset".to_string(),
-            "Description".to_string(),
-            "Default collation".to_string(),
-            "Maxlen".to_string(),
-        ]);
-    }
-
-    if normalized.starts_with("SHOW TABLES") {
-        return Some(vec!["Tables_in_current_schema".to_string()]);
-    }
-
-    if normalized.starts_with("SHOW INDEX")
-        || normalized.starts_with("SHOW INDEXES")
-        || normalized.starts_with("SHOW KEYS")
-    {
-        return Some(vec![
-            "Table".to_string(),
-            "Non_unique".to_string(),
-            "Key_name".to_string(),
-            "Seq_in_index".to_string(),
-            "Column_name".to_string(),
-            "Collation".to_string(),
-            "Cardinality".to_string(),
-            "Sub_part".to_string(),
-            "Packed".to_string(),
-            "Null".to_string(),
-            "Index_type".to_string(),
-            "Comment".to_string(),
-            "Index_comment".to_string(),
-            "Visible".to_string(),
-            "Expression".to_string(),
-        ]);
-    }
-
-    None
-}
-
-fn infer_query_result_columns(query: &Query) -> Vec<String> {
-    match query.body.as_ref() {
-        SetExpr::Select(select) => select
-            .projection
-            .iter()
-            .map(infer_select_item_name)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn infer_select_item_name(item: &SelectItem) -> String {
-    match item {
-        SelectItem::UnnamedExpr(expr) => infer_expr_name(expr),
-        SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
-        SelectItem::QualifiedWildcard(_, _) | SelectItem::Wildcard(_) => "*".to_string(),
-    }
-}
-
-fn infer_expr_name(expr: &Expr) -> String {
-    match expr {
-        Expr::Identifier(ident) => ident.value.clone(),
-        Expr::CompoundIdentifier(parts) => parts.last().map(|p| p.value.clone()).unwrap_or_else(|| expr.to_string()),
-        _ => expr.to_string(),
-    }
-}
-
-fn canned_response_for_query(query: &str) -> Option<(Vec<String>, Vec<Vec<String>>)> {
-    let normalized = query.trim();
-    if normalized.eq_ignore_ascii_case("SELECT VERSION()") {
-        return Some((
-            vec!["VERSION()".to_string()],
-            vec![vec![MYSQL_COMPAT_VERSION.clone()]],
-        ));
-    }
-    if normalized.eq_ignore_ascii_case("SELECT @@VERSION") {
-        return Some((
-            vec!["@@VERSION".to_string()],
-            vec![vec![MYSQL_COMPAT_VERSION.clone()]],
-        ));
-    }
-    if normalized.eq_ignore_ascii_case("SELECT @@VERSION_COMMENT") {
-        return Some((
-            vec!["@@VERSION_COMMENT".to_string()],
-            vec![vec![MYSQL_COMPAT_VERSION_COMMENT.clone()]],
-        ));
-    }
-    if normalized.eq_ignore_ascii_case("SELECT @@SESSION.SQL_MODE")
-        || normalized.eq_ignore_ascii_case("SELECT @@SQL_MODE")
-    {
-        return Some((
-            vec![normalized.to_string()],
-            vec![vec!["NO_AUTO_VALUE_ON_ZERO".to_string()]],
-        ));
-    }
-    None
-}
-
-/// Matches `SELECT LAST_INSERT_ID()` with an optional alias, returning the column
-/// name the client should see.
-fn select_last_insert_id_alias(query: &str) -> Option<String> {
-    static LAST_INSERT_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?ix)^\s*SELECT\s+LAST_INSERT_ID\s*\(\s*\)\s*(?:AS\s+)?(?:`([^`]+)`|\b([A-Za-z_][A-Za-z0-9_]*)\b)?\s*;?\s*$")
-            .expect("valid LAST_INSERT_ID select regex")
-    });
-    let caps = LAST_INSERT_ID_RE.captures(query)?;
-    let alias = caps
-        .get(1)
-        .or_else(|| caps.get(2))
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_else(|| "LAST_INSERT_ID()".to_string());
-    Some(alias)
-}
-
-fn dynamic_canned_response_for_query(
-    connection_id: u32,
-    current_db: Option<&str>,
-    session_collation: &str,
-    session_sql_mode: &str,
-    transaction_isolation: &str,
-    last_insert_id: u64,
-    query: &str,
-) -> Option<(Vec<String>, Vec<Vec<String>>)> {
-    let normalized = query.trim();
-    if let Some(response) = dynamic_canned_response_for_system_variable_select(
-        session_collation,
-        session_sql_mode,
-        transaction_isolation,
-        normalized,
-    ) {
-        return Some(response);
-    }
-
-    // `SELECT LAST_INSERT_ID()` is how many MySQL clients read back a generated key
-    // (PDO's lastInsertId() instead reads the value from the OK packet). The value is
-    // per-connection session state, so it is answered here rather than in PostgreSQL.
-    if let Some(alias) = select_last_insert_id_alias(normalized) {
-        return Some((vec![alias], vec![vec![last_insert_id.to_string()]]));
-    }
-    if normalized.eq_ignore_ascii_case("SELECT CONNECTION_ID()") {
-        return Some((
-            vec!["CONNECTION_ID()".to_string()],
-            vec![vec![connection_id.to_string()]],
-        ));
-    }
-    if normalized.eq_ignore_ascii_case("SELECT DATABASE()") {
-        return Some((
-            vec!["DATABASE()".to_string()],
-            vec![vec![current_db.unwrap_or_default().to_string()]],
-        ));
-    }
-    if normalized.eq_ignore_ascii_case("SELECT @@COLLATION_CONNECTION") {
-        return Some((
-            vec!["@@collation_connection".to_string()],
-            vec![vec![session_collation.to_string()]],
-        ));
-    }
-    if normalized.eq_ignore_ascii_case("SHOW GLOBAL VARIABLES LIKE 'T%_ISOLATION'")
-        || normalized.eq_ignore_ascii_case("SHOW GLOBAL VARIABLES LIKE 't%_isolation'")
-    {
-        return Some((
-            vec!["Variable_name".to_string(), "Value".to_string()],
-            vec![vec![
-                "transaction_isolation".to_string(),
-                transaction_isolation.to_string(),
-            ]],
-        ));
-    }
-    None
-}
-
-fn dynamic_canned_response_for_system_variable_select(
-    session_collation: &str,
-    session_sql_mode: &str,
-    transaction_isolation: &str,
-    query: &str,
-) -> Option<(Vec<String>, Vec<Vec<String>>)> {
-    let captures = SELECT_SYSTEM_VARIABLE_RE.captures(query)?;
-    let scope = captures.get(1).map(|value| value.as_str());
-    let variable_match = captures.get(2)?;
-    let variable = variable_match.as_str().to_ascii_lowercase();
-    let alias = captures.get(3).map(|value| value.as_str().to_string());
-
-    let value = match variable.as_str() {
-        "sql_mode" => session_sql_mode.to_string(),
-        "collation_connection" => session_collation.to_string(),
-        "transaction_isolation" | "tx_isolation" => transaction_isolation.to_string(),
-        "version" => MYSQL_COMPAT_VERSION.clone(),
-        "version_comment" => MYSQL_COMPAT_VERSION_COMMENT.clone(),
-        _ => return None,
-    };
-
-    let column_name = alias.unwrap_or_else(|| {
-        if let Some(scope) = scope {
-            format!("@@{scope}.{}", variable_match.as_str())
-        } else {
-            format!("@@{}", variable_match.as_str())
-        }
-    });
-
-    Some((vec![column_name], vec![vec![value]]))
 }
 
 fn parse_kill_connection_id(query: &str) -> Option<u32> {
@@ -1106,427 +1184,61 @@ fn abort_if_connection_killed(connection_id: u32) -> Result<(), MySqlServerError
     Ok(())
 }
 
-fn handle_mysql_session_query(
-    backend: &mut MySqlBackend,
-    query: &str,
-) -> Result<Option<OkResponse>, MySqlServerError> {
-    let trimmed = query.trim().trim_end_matches(';').trim();
-    let upper = trimmed.to_ascii_uppercase();
-
-    if upper.starts_with("SET NAMES ") {
-        apply_set_names(backend, trimmed)?;
-        return Ok(Some(ok_response(backend.in_transaction)));
+/// The collation for `SET NAMES`, or `None` if it is not one of the character set's.
+fn collation_for(charset: Charset, collation: Option<&str>) -> Option<String> {
+    let collation = collation.unwrap_or("default").to_ascii_lowercase();
+    // Some clients put a character set in its place.
+    if collation == "default" || Charset::named(&collation).is_some() {
+        return Some(charset.default_collation().to_string());
     }
-
-    if is_set_sql_mode_query(&upper) {
-        backend.session_sql_mode = parse_set_sql_mode_value(trimmed);
-        return Ok(Some(ok_response(backend.in_transaction)));
-    }
-
-    if upper.starts_with("USE ") {
-        if let Some(database_name) = parse_use_database_name(trimmed) {
-            backend.current_db = Some(database_name.clone());
-            set_default_database_name(Some(&database_name));
-        }
-        return Ok(Some(ok_response(backend.in_transaction)));
-    }
-
-    if upper.starts_with("SET SESSION TRANSACTION ISOLATION LEVEL ") {
-        let level = trimmed["SET SESSION TRANSACTION ISOLATION LEVEL ".len()..].trim();
-        backend.transaction_isolation = normalize_transaction_isolation(level);
-        return Ok(Some(ok_response(backend.in_transaction)));
-    }
-
-    if upper.starts_with("SET TRANSACTION ISOLATION LEVEL ") {
-        let level = trimmed["SET TRANSACTION ISOLATION LEVEL ".len()..].trim();
-        backend.transaction_isolation = normalize_transaction_isolation(level);
-        return Ok(Some(ok_response(backend.in_transaction)));
-    }
-
-    Ok(None)
+    let own = collation.starts_with(&format!("{}_", charset.name)) || (charset.name == "utf8" && collation.starts_with("utf8mb3_"));
+    own.then_some(collation)
 }
 
-fn apply_set_names(backend: &mut MySqlBackend, sql: &str) -> Result<(), MySqlServerError> {
-    let payload = sql["SET NAMES ".len()..].trim();
-    let mut parts = payload.splitn(2, char::is_whitespace);
-    let charset = normalize_mysql_charset(
-        parts
-        .next()
-        .unwrap_or_default()
-        .trim_matches('\'')
-        .trim_matches('"')
-        .trim(),
-    );
-
-    if default_mysql_collation_for_charset(&charset).is_none() {
-        return Err(MySqlServerError::Middleware(MiddlewareError::Execution(format!(
-            "unknown character set: {charset}"
-        ))));
-    }
-
-    let mut collation = None;
-    if let Some(rest) = parts.next() {
-        let rest = rest.trim();
-        if !rest.is_empty() {
-            let upper = rest.to_ascii_uppercase();
-            if let Some(value) = upper.strip_prefix("COLLATE ") {
-                let original = &rest[rest.len() - value.len()..];
-                collation = Some(
-                    original
-                        .trim()
-                        .trim_matches('\'')
-                        .trim_matches('"')
-                        .to_ascii_lowercase(),
-                );
-            }
+/// The name in `CREATE DATABASE [IF NOT EXISTS] name ...` and its relatives, given
+/// the text after the keywords.
+fn parse_database_name(rest: &str) -> Option<String> {
+    let mut rest = rest.trim();
+    for (prefix, words) in [("IF NOT EXISTS", 3), ("IF EXISTS", 2)] {
+        if rest.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix)) {
+            rest = after_words(rest, words);
         }
     }
+    let name = rest.split_whitespace().next()?.trim_matches(';').trim_matches('`').trim_matches('"');
+    (!name.is_empty()).then(|| name.to_string())
+}
 
-    if let Some(collation) = collation {
-        let collation = normalize_mysql_collation(&charset, &collation)?;
-        if !collation_matches_charset(&charset, &collation) {
-            return Err(MySqlServerError::Middleware(MiddlewareError::Execution(format!(
-                "unknown collation: {collation}"
-            ))));
-        }
-        backend.session_collation = collation;
-    } else if let Some(default_collation) = default_mysql_collation_for_charset(&charset) {
-        backend.session_collation = default_collation.to_string();
+fn parse_database_statement(sql: &str) -> bool {
+    sql.split_whitespace().nth(1).is_some_and(|w| w.eq_ignore_ascii_case("DATABASE") || w.eq_ignore_ascii_case("SCHEMA"))
+}
+
+/// `SELECT ?` returns what was bound: a number for a number. PostgreSQL would settle
+/// for text, knowing no better.
+fn type_selected_params(sql: &str, params: &[PgParam]) -> String {
+    static SELECTED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // Only a query of its own: elsewhere the type follows from the column or the UNION.
+    if !sql.starts_with("SELECT") || contains_ignore_case(sql, "UNION") {
+        return sql.to_string();
     }
-
-    backend.session_charset = charset;
-    Ok(())
+    let selected = SELECTED.get_or_init(|| regex::Regex::new(r#"(^SELECT )\$(\d+)( AS "|, | FROM |$)|()\$(\d+)( AS ")"#).expect("valid regex"));
+    selected
+        .replace_all(sql, |caps: &regex::Captures<'_>| {
+            let group = |a: usize, b: usize| caps.get(a).or_else(|| caps.get(b)).map_or("", |m| m.as_str());
+            let (before, index, after) = (group(1, 4), group(2, 5), group(3, 6));
+            // Strings are bound as bytes; text is a number or a date.
+            let cast = match index.parse::<usize>().ok().and_then(|index| params.get(index.wrapping_sub(1))) {
+                Some(PgParam::Text(value)) if value.parse::<i64>().is_ok() => "::bigint",
+                Some(PgParam::Text(value)) if value.parse::<u64>().is_ok() => "::numeric",
+                Some(PgParam::Text(value)) if value.parse::<f64>().is_ok() => "::double precision",
+                _ => "",
+            };
+            format!("{before}${index}{cast}{after}")
+        })
+        .into_owned()
 }
 
-fn normalize_mysql_charset(charset: &str) -> String {
-    match charset.to_ascii_lowercase().as_str() {
-        "utf8mb3" => "utf8".to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn normalize_mysql_collation(charset: &str, collation: &str) -> Result<String, MySqlServerError> {
-    let collation = collation.to_ascii_lowercase();
-    if collation == "default" || matches!(collation.as_str(), "utf8" | "utf8mb3" | "utf8mb4") {
-        return default_mysql_collation_for_charset(charset)
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| {
-                MySqlServerError::Middleware(MiddlewareError::Execution(format!(
-                    "unknown character set: {charset}"
-                )))
-            });
-    }
-
-    Ok(collation)
-}
-
-fn default_mysql_collation_for_charset(charset: &str) -> Option<&'static str> {
-    match charset {
-        "utf8" => Some("utf8_general_ci"),
-        "utf8mb4" => Some("utf8mb4_general_ci"),
-        _ => None,
-    }
-}
-
-fn collation_matches_charset(charset: &str, collation: &str) -> bool {
-    collation.starts_with(&(charset.to_string() + "_"))
-}
-
-fn normalize_transaction_isolation(level: &str) -> String {
-    level
-        .split_whitespace()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
-        .to_ascii_uppercase()
-}
-
-/// True when a session sql_mode makes double quotes delimit identifiers.
-fn sql_mode_enables_ansi_quotes(sql_mode: &str) -> bool {
-    sql_mode.split(',').any(|flag| {
-        let flag = flag.trim();
-        flag.eq_ignore_ascii_case("ANSI") || flag.eq_ignore_ascii_case("ANSI_QUOTES")
-    })
-}
-
-/// The translator config for this connection, with the ANSI_QUOTES flag taken
-/// from whatever sql_mode the client last set.
-fn translator_config_for_session(
-    base: &TranslatorConfig,
-    session_sql_mode: &str,
-) -> TranslatorConfig {
-    let mut cfg = base.clone();
-    cfg.ansi_quotes = sql_mode_enables_ansi_quotes(session_sql_mode);
-    cfg
-}
-
-/// Does this statement open or close a transaction?
-///
-/// MySQL clients do not track this themselves: PDO's `inTransaction()` and its
-/// commit/rollback bookkeeping read SERVER_STATUS_IN_TRANS out of the server's
-/// OK packet. Without it, a client sees `beginTransaction()` silently fail to
-/// take effect and then reports "There is no active transaction" on commit.
-/// An OK packet carrying the session's transaction status.
-fn ok_response(in_transaction: bool) -> OkResponse {
-    let mut status_flags = StatusFlags::SERVER_STATUS_AUTOCOMMIT;
-    if in_transaction {
-        status_flags |= StatusFlags::SERVER_STATUS_IN_TRANS;
-        status_flags.remove(StatusFlags::SERVER_STATUS_AUTOCOMMIT);
-    }
-    OkResponse {
-        status_flags,
-        ..Default::default()
-    }
-}
-
-fn transaction_state_change(sql: &str) -> Option<bool> {
-    let upper = sql.trim_start().trim_end_matches(';').to_ascii_uppercase();
-    if upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION") {
-        return Some(true);
-    }
-    if upper.starts_with("COMMIT") || upper.starts_with("ROLLBACK") {
-        // Releasing or rolling back to a savepoint leaves the transaction open.
-        if upper.contains("SAVEPOINT") {
-            return None;
-        }
-        return Some(false);
-    }
-    None
-}
-
-fn is_set_sql_mode_query(upper: &str) -> bool {
-    upper.starts_with("SET SQL_MODE")
-        || upper.starts_with("SET SESSION SQL_MODE")
-        || upper.starts_with("SET @@SQL_MODE")
-        || upper.starts_with("SET @@SESSION.SQL_MODE")
-}
-
-fn parse_set_sql_mode_value(sql: &str) -> String {
-    let Some((_, value)) = sql.split_once('=') else {
-        return String::new();
-    };
-
-    value
-        .trim()
-        .trim_end_matches(';')
-        .trim()
-        .trim_matches('\'')
-        .trim_matches('"')
-        .to_string()
-}
-
-fn is_compat_noop_query(query: &str) -> bool {
-    let normalized = query.trim().to_ascii_uppercase();
-    normalized.starts_with("SET NAMES ")
-        || normalized.starts_with("SET SQL_MODE")
-        || is_set_sql_mode_query(&normalized)
-        || normalized.starts_with("USE ")
-        || normalized.starts_with("CREATE DATABASE ")
-        || normalized.starts_with("DROP DATABASE ")
-        || is_mysql_session_compat_noop(&normalized)
-}
-
-fn active_schema_name(current_db: Option<&str>) -> Option<&str> {
-    current_db.filter(|db| !db.trim().is_empty())
-}
-
-fn default_database_name() -> Option<String> {
-    DEFAULT_DATABASE_NAME.lock().ok().and_then(|db| db.clone())
-}
-
-fn set_default_database_name(db_name: Option<&str>) {
-    if let Ok(mut current) = DEFAULT_DATABASE_NAME.lock() {
-        *current = db_name
-            .map(str::trim)
-            .filter(|db| !db.is_empty())
-            .map(ToOwned::to_owned);
-    }
-}
-
-fn clear_default_database_name_if_matches(db_name: &str) {
-    if let Ok(mut current) = DEFAULT_DATABASE_NAME.lock() {
-        if current.as_deref() == Some(db_name) {
-            *current = None;
-        }
-    }
-}
-
-fn parse_database_name(sql: &str, prefix: &str) -> Option<String> {
-    let rest = sql.trim().strip_prefix(prefix)?.trim();
-    let rest = rest
-        .strip_prefix("IF NOT EXISTS ")
-        .or_else(|| rest.strip_prefix("IF EXISTS "))
-        .unwrap_or(rest)
-        .trim();
-    let ident = rest
-        .split_whitespace()
-        .next()?
-        .trim_matches(';')
-        .trim_matches('`')
-        .trim_matches('"');
-    if ident.is_empty() {
-        None
-    } else {
-        Some(ident.to_string())
-    }
-}
-
-fn parse_create_database_name(sql: &str) -> Option<String> {
-    parse_database_name(sql, "CREATE DATABASE")
-        .or_else(|| parse_database_name(sql, "create database"))
-}
-
-/// `USE <db>` is the statement form of COM_INIT_DB, so it selects the schema
-/// the session resolves unqualified table names against.
-fn parse_use_database_name(sql: &str) -> Option<String> {
-    parse_database_name(sql, "USE").or_else(|| parse_database_name(sql, "use"))
-}
-
-fn parse_drop_database_name(sql: &str) -> Option<String> {
-    parse_database_name(sql, "DROP DATABASE").or_else(|| parse_database_name(sql, "drop database"))
-}
-
-fn is_mysql_session_compat_noop(normalized_query: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "SET WAIT_TIMEOUT",
-        "SET SESSION WAIT_TIMEOUT",
-        "SET @@WAIT_TIMEOUT",
-        "SET @@SESSION.WAIT_TIMEOUT",
-        "SET INTERACTIVE_TIMEOUT",
-        "SET SESSION INTERACTIVE_TIMEOUT",
-        "SET @@INTERACTIVE_TIMEOUT",
-        "SET @@SESSION.INTERACTIVE_TIMEOUT",
-        "SET SESSION GROUP_CONCAT_MAX_LEN",
-        "SET @@SESSION.GROUP_CONCAT_MAX_LEN",
-        "SET @@GROUP_CONCAT_MAX_LEN",
-        "SET @@INNODB_LOCK_WAIT_TIMEOUT",
-        "SET @@SESSION.INNODB_LOCK_WAIT_TIMEOUT",
-        "SET SESSION SQL_REQUIRE_PRIMARY_KEY",
-        "SET @@SESSION.SQL_REQUIRE_PRIMARY_KEY",
-        "SET @@SQL_REQUIRE_PRIMARY_KEY",
-        "SET GLOBAL INNODB_FORCE_PRIMARY_KEY",
-        "SET SESSION CHARACTER_SET_CLIENT",
-        "SET SESSION CHARACTER_SET_RESULTS",
-        "SET SESSION COLLATION_CONNECTION",
-        "SET CHARACTER_SET_CLIENT",
-        "SET CHARACTER_SET_RESULTS",
-        "SET COLLATION_CONNECTION",
-        "SET TIME_ZONE",
-        "SET SESSION TIME_ZONE",
-        "SET FOREIGN_KEY_CHECKS",
-        "SET UNIQUE_CHECKS",
-        "SET SQL_NOTES",
-        "SET SESSION TRANSACTION ISOLATION LEVEL",
-        "SET TRANSACTION ISOLATION LEVEL",
-    ];
-
-    PREFIXES
-        .iter()
-        .any(|prefix| normalized_query.starts_with(prefix))
-}
-
-fn decode_mysql_params(params: ParamParser<'_>) -> Result<Vec<PgParam>, MiddlewareError> {
-    params.into_iter().map(decode_mysql_param).collect()
-}
-
-fn normalize_mysql_query_bytes(query: &[u8]) -> Result<String, MiddlewareError> {
-    if !query.contains(&0) {
-        if let Ok(query) = std::str::from_utf8(query) {
-            return Ok(query.to_string());
-        }
-    }
-
-    let mut output = Vec::with_capacity(query.len());
-    let mut cursor = 0;
-    while cursor < query.len() {
-        if query[cursor] != b'\'' {
-            output.push(query[cursor]);
-            cursor += 1;
-            continue;
-        }
-
-        let literal_start = cursor;
-        cursor += 1;
-        let content_start = cursor;
-        let mut escaped = false;
-        while cursor < query.len() {
-            let byte = query[cursor];
-            if escaped {
-                escaped = false;
-                cursor += 1;
-                continue;
-            }
-            if byte == b'\\' {
-                escaped = true;
-                cursor += 1;
-                continue;
-            }
-            if byte == b'\'' {
-                if query.get(cursor + 1) == Some(&b'\'') {
-                    cursor += 2;
-                    continue;
-                }
-                break;
-            }
-            cursor += 1;
-        }
-
-        if cursor == query.len() {
-            return Err(MiddlewareError::Parse(
-                "unterminated string literal in MySQL query payload".to_string(),
-            ));
-        }
-
-        let content = &query[content_start..cursor];
-        if std::str::from_utf8(content).is_ok() && !content.contains(&0) {
-            output.extend_from_slice(&query[literal_start..=cursor]);
-        } else {
-            let decoded = decode_mysql_escaped_bytes(content);
-            output.extend_from_slice(b"X'");
-            for byte in decoded {
-                output.extend_from_slice(format!("{byte:02x}").as_bytes());
-            }
-            output.push(b'\'');
-        }
-        cursor += 1;
-    }
-
-    String::from_utf8(output).map_err(|err| {
-        MiddlewareError::Parse(format!(
-            "non-UTF-8 bytes outside a MySQL string literal at byte {}",
-            err.utf8_error().valid_up_to()
-        ))
-    })
-}
-
-fn decode_mysql_escaped_bytes(content: &[u8]) -> Vec<u8> {
-    let mut decoded = Vec::with_capacity(content.len());
-    let mut cursor = 0;
-    while cursor < content.len() {
-        if content[cursor] == b'\'' && content.get(cursor + 1) == Some(&b'\'') {
-            decoded.push(b'\'');
-            cursor += 2;
-            continue;
-        }
-        if content[cursor] != b'\\' || cursor + 1 == content.len() {
-            decoded.push(content[cursor]);
-            cursor += 1;
-            continue;
-        }
-
-        cursor += 1;
-        decoded.push(match content[cursor] {
-            b'0' => 0,
-            b'b' => 8,
-            b'n' => b'\n',
-            b'r' => b'\r',
-            b't' => b'\t',
-            b'Z' => 0x1a,
-            byte => byte,
-        });
-        cursor += 1;
-    }
-    decoded
+fn decode_mysql_params(params: ParamParser<'_>, charset: Charset) -> Result<Vec<PgParam>, MiddlewareError> {
+    params.into_iter().map(|param| decode_mysql_param(param, charset)).collect()
 }
 
 fn translate_preparable_sql(
@@ -1552,19 +1264,7 @@ fn translate_preparable_sql(
 }
 
 fn replace_prepare_params_with_string_literals(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut idx = 1usize;
-    for ch in sql.chars() {
-        if ch == '?' {
-            out.push('\'');
-            out.push_str(&prepare_param_marker(idx));
-            out.push('\'');
-            idx += 1;
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+    scan_prepare_placeholders(sql, |idx| format!("'{}'", prepare_param_marker(idx)))
 }
 
 fn restore_prepare_param_markers(sql: &str) -> String {
@@ -1592,17 +1292,20 @@ fn count_prepare_placeholders(sql: &str) -> usize {
 }
 
 fn rewrite_prepare_placeholders_for_postgres(sql: &str) -> Result<String, MiddlewareError> {
-    let rewritten = scan_prepare_placeholders(sql, |index| format!("${index}"));
-    let expected = count_prepare_placeholders(sql);
-    if expected == 0 {
-        return Ok(rewritten);
+    // Not scan_prepare_placeholders: this is PostgreSQL's dialect already, in which a
+    // backslash does not escape the quote after it.
+    let (mut out, mut index, mut i) = (String::with_capacity(sql.len() + 8), 0, 0);
+    while i < sql.len() {
+        let end = crate::literals::skip_opaque_postgres(sql, i).unwrap_or_else(|| i + sql[i..].chars().next().map_or(1, char::len_utf8));
+        if &sql[i..end] == "?" {
+            index += 1;
+            out.push_str(&format!("${index}"));
+        } else {
+            out.push_str(&sql[i..end]);
+        }
+        i = end;
     }
-    if !rewritten.contains("$1") {
-        return Err(MiddlewareError::Translation(
-            "failed to rewrite prepared statement placeholders".to_string(),
-        ));
-    }
-    Ok(rewritten)
+    Ok(out)
 }
 
 fn scan_prepare_placeholders(
@@ -1725,9 +1428,13 @@ fn scan_prepare_placeholders(
     out
 }
 
-fn decode_mysql_param(param: opensrv_mysql::ParamValue<'_>) -> Result<PgParam, MiddlewareError> {
+fn decode_mysql_param(param: opensrv_mysql::ParamValue<'_>, charset: Charset) -> Result<PgParam, MiddlewareError> {
     match param.value.into_inner() {
         ValueInner::NULL => Ok(PgParam::Null),
+        ValueInner::Bytes(bytes) if !charset.is_utf8() && matches!(param.coltype, ColumnType::MYSQL_TYPE_STRING | ColumnType::MYSQL_TYPE_VAR_STRING | ColumnType::MYSQL_TYPE_VARCHAR) => {
+            let text = charset.decode(bytes).ok_or_else(|| MiddlewareError::Execution(format!("invalid {} string in a parameter", charset.name)))?;
+            Ok(PgParam::Bytes(text.into_bytes()))
+        }
         ValueInner::Bytes(bytes) => Ok(PgParam::Bytes(bytes.to_vec())),
         ValueInner::Int(v) => Ok(PgParam::Text(v.to_string())),
         ValueInner::UInt(v) => Ok(PgParam::Text(v.to_string())),
@@ -1821,36 +1528,15 @@ mod tests {
     use crate::config::TranslatorConfig;
 
     #[test]
-    fn answers_select_last_insert_id_from_session_state() {
-        // Many MySQL clients read a generated key with `SELECT LAST_INSERT_ID()`
-        // rather than the OK packet, and PostgreSQL has no such function.
-        let (columns, rows) = dynamic_canned_response_for_query(
-            9,
-            Some("app"),
-            "utf8mb4_general_ci",
-            "",
-            "REPEATABLE-READ",
-            4711,
-            "SELECT LAST_INSERT_ID()",
-        )
-        .expect("LAST_INSERT_ID() should be answered from session state");
-        assert_eq!(columns, vec!["LAST_INSERT_ID()".to_string()]);
-        assert_eq!(rows, vec![vec!["4711".to_string()]]);
-    }
-
-    #[test]
-    fn select_last_insert_id_keeps_its_alias() {
-        let (columns, _) = dynamic_canned_response_for_query(
-            9,
-            Some("app"),
-            "utf8mb4_general_ci",
-            "",
-            "REPEATABLE-READ",
-            7,
-            "SELECT LAST_INSERT_ID() AS `id`",
-        )
-        .expect("aliased LAST_INSERT_ID() should be answered");
-        assert_eq!(columns, vec!["id".to_string()]);
+    fn selected_numbers_stay_numbers() {
+        let params = [PgParam::Text("1".into()), PgParam::Text("1.5".into()), PgParam::Bytes(b"2".to_vec())];
+        assert_eq!(
+            type_selected_params(r#"SELECT $1 AS "a", $2 AS "b", $3 AS "c" FROM t WHERE x = $1"#, &params),
+            r#"SELECT $1::bigint AS "a", $2::double precision AS "b", $3 AS "c" FROM t WHERE x = $1"#
+        );
+        assert_eq!(type_selected_params("SELECT $1", &params), "SELECT $1::bigint");
+        let union = "SELECT $1 UNION SELECT 'a'";
+        assert_eq!(type_selected_params(union, &params), union);
     }
 
     #[test]
@@ -1884,66 +1570,6 @@ mod tests {
     }
 
     #[test]
-    fn infer_columns_for_simple_select_prepare() {
-        let columns = infer_result_columns("SELECT option_value FROM `matomo_option` WHERE option_name = ?");
-        assert_eq!(columns, vec!["option_value".to_string()]);
-    }
-
-    #[test]
-    fn infer_columns_for_show_variables_prepare() {
-        let columns = infer_prepare_result_columns(
-            "SHOW VARIABLES LIKE 'character_set_database'",
-            "SELECT * FROM something",
-        );
-        assert_eq!(columns, vec!["Variable_name".to_string(), "Value".to_string()]);
-    }
-
-    #[test]
-    fn infer_columns_for_show_charset_prepare() {
-        let columns = infer_prepare_result_columns(
-            "SHOW CHARACTER SET LIKE 'utf8mb4'",
-            "SELECT * FROM something",
-        );
-        assert_eq!(
-            columns,
-            vec![
-                "Charset".to_string(),
-                "Description".to_string(),
-                "Default collation".to_string(),
-                "Maxlen".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn infer_columns_for_show_index_prepare() {
-        let columns = infer_prepare_result_columns(
-            "SHOW INDEX FROM `log_visit` WHERE Key_name = ?",
-            "SELECT * FROM something",
-        );
-        assert_eq!(
-            columns,
-            vec![
-                "Table".to_string(),
-                "Non_unique".to_string(),
-                "Key_name".to_string(),
-                "Seq_in_index".to_string(),
-                "Column_name".to_string(),
-                "Collation".to_string(),
-                "Cardinality".to_string(),
-                "Sub_part".to_string(),
-                "Packed".to_string(),
-                "Null".to_string(),
-                "Index_type".to_string(),
-                "Comment".to_string(),
-                "Index_comment".to_string(),
-                "Visible".to_string(),
-                "Expression".to_string(),
-            ]
-        );
-    }
-
-    #[test]
     fn count_placeholders_ignores_literals_and_comments() {
         let sql = "SELECT '?', col FROM t WHERE a = ? AND b = \"?\" /* ? */ -- ?\n AND c = ?";
         assert_eq!(count_prepare_placeholders(sql), 2);
@@ -1966,121 +1592,13 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_matomo_binary_config_id_literal() {
-        let mut query = b"SELECT idvisit FROM matomo_log_visit WHERE config_id = '".to_vec();
-        query.extend_from_slice(&[0x2d, 0xf0, 0x86, 0xe6, 0x29, 0xbb, 0x0f, 0xf4]);
-        query.extend_from_slice(b"' LIMIT 1");
-
-        assert_eq!(
-            normalize_mysql_query_bytes(&query).unwrap(),
-            "SELECT idvisit FROM matomo_log_visit WHERE config_id = X'2df086e629bb0ff4' LIMIT 1"
-        );
-    }
-
-    #[test]
-    fn normalizes_nul_and_mysql_escapes_in_binary_literal() {
-        let query = b"SELECT 1 WHERE payload = 'a\\0b\\\\c\\'d\0'";
-
-        assert_eq!(
-            normalize_mysql_query_bytes(query).unwrap(),
-            "SELECT 1 WHERE payload = X'6100625c63276400'"
-        );
-    }
-
-    #[test]
-    fn rejects_non_utf8_bytes_outside_literals() {
-        let error = normalize_mysql_query_bytes(b"SELECT \xff").unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("non-UTF-8 bytes outside a MySQL string literal"));
-    }
-
-    #[test]
-    fn mysql_session_compat_noops_cover_wait_timeout() {
-        assert!(is_compat_noop_query("SET wait_timeout=28800"));
-        assert!(is_compat_noop_query("SET SESSION group_concat_max_len=131072"));
-        assert!(is_compat_noop_query("SET @@innodb_lock_wait_timeout = 3"));
-    }
-
-    #[test]
-    fn canned_response_supports_select_session_sql_mode() {
-        let (columns, rows) = canned_response_for_query("SELECT @@SESSION.sql_mode").unwrap();
-        assert_eq!(columns, vec!["SELECT @@SESSION.sql_mode".to_string()]);
-        assert_eq!(rows, vec![vec!["NO_AUTO_VALUE_ON_ZERO".to_string()]]);
-    }
-
-    #[test]
-    fn dynamic_canned_response_supports_aliased_sql_mode_selects() {
-        let (columns, rows) = dynamic_canned_response_for_query(
-            10,
-            Some("latest_stable"),
-            "utf8mb4_general_ci",
-            "NO_AUTO_VALUE_ON_ZERO",
-            "REPEATABLE-READ",
-            0,
-            "SELECT @@sql_mode AS sql_mode",
-        )
-        .unwrap();
-        assert_eq!(columns, vec!["sql_mode".to_string()]);
-        assert_eq!(rows, vec![vec!["NO_AUTO_VALUE_ON_ZERO".to_string()]]);
-
-        let (columns, rows) = dynamic_canned_response_for_query(
-            10,
-            Some("latest_stable"),
-            "utf8mb4_general_ci",
-            "ANSI_QUOTES",
-            "REPEATABLE-READ",
-            0,
-            "SELECT @@SESSION.sql_mode",
-        )
-        .unwrap();
-        assert_eq!(columns, vec!["@@SESSION.sql_mode".to_string()]);
-        assert_eq!(rows, vec![vec!["ANSI_QUOTES".to_string()]]);
-    }
-
-    #[test]
-    fn dynamic_canned_response_preserves_system_variable_column_case() {
-        let (columns, rows) = dynamic_canned_response_for_query(
-            10,
-            Some("latest_stable"),
-            "utf8mb4_general_ci",
-            "NO_AUTO_VALUE_ON_ZERO",
-            "REPEATABLE-READ",
-            0,
-            "SELECT @@VERSION",
-        )
-        .unwrap();
-
-        assert_eq!(columns, vec!["@@VERSION".to_string()]);
-        assert_eq!(rows, vec![vec!["11.8.7-MariaDB-ubu2404".to_string()]]);
-    }
-
-    #[test]
-    fn set_sql_mode_variants_are_session_compat_queries() {
-        assert!(is_compat_noop_query("SET SESSION sql_mode = 'ANSI_QUOTES'"));
-        assert!(is_compat_noop_query("SET @@sql_mode = ''"));
-        assert!(is_compat_noop_query(
-            "SET @@SESSION.sql_mode = 'NO_AUTO_VALUE_ON_ZERO'"
-        ));
-    }
-
-    #[test]
-    fn charset_style_collation_values_map_to_mysql_defaults() {
-        assert_eq!(normalize_mysql_charset("utf8mb3"), "utf8");
-        assert_eq!(
-            normalize_mysql_collation("utf8", "utf8").unwrap(),
-            "utf8_general_ci"
-        );
-        assert_eq!(
-            normalize_mysql_collation("utf8mb4", "utf8").unwrap(),
-            "utf8mb4_general_ci"
-        );
-        assert_eq!(
-            normalize_mysql_collation("utf8mb4", "DEFAULT").unwrap(),
-            "utf8mb4_general_ci"
-        );
-        assert!(collation_matches_charset("utf8", "utf8_general_ci"));
-        assert!(collation_matches_charset("utf8mb4", "utf8mb4_general_ci"));
+    fn set_names_checks_the_collation() {
+        let named = |name| Charset::named(name).unwrap();
+        assert_eq!(named("utf8mb3").name, "utf8");
+        assert_eq!(collation_for(named("utf8mb4"), Some("utf8")).as_deref(), Some("utf8mb4_general_ci"));
+        assert_eq!(collation_for(named("utf8mb4"), Some("DEFAULT")).as_deref(), Some("utf8mb4_general_ci"));
+        assert_eq!(collation_for(named("utf8"), Some("utf8_unicode_ci")).as_deref(), Some("utf8_unicode_ci"));
+        assert_eq!(collation_for(named("utf8"), Some("utf8mb4_unicode_ci")), None);
     }
 }
 
@@ -2131,25 +1649,45 @@ mod column_type_tests {
     fn numeric_columns_are_announced_as_numbers() {
         // The point of announcing a type at all: a client in a language where
         // "0" is truthy must receive a number, not a string.
-        assert_eq!(mysql_column_type(ColumnKind::Tiny), ColumnType::MYSQL_TYPE_LONGLONG);
-        assert_eq!(mysql_column_type(ColumnKind::Int), ColumnType::MYSQL_TYPE_LONGLONG);
+        assert_eq!(mysql_column_type(ColumnKind::Bool), ColumnType::MYSQL_TYPE_LONG);
+        assert_eq!(mysql_column_type(ColumnKind::Int), ColumnType::MYSQL_TYPE_LONG);
         assert_eq!(mysql_column_type(ColumnKind::BigInt), ColumnType::MYSQL_TYPE_LONGLONG);
         assert_eq!(mysql_column_type(ColumnKind::Double), ColumnType::MYSQL_TYPE_DOUBLE);
     }
 
     #[test]
-    fn everything_else_stays_a_string() {
-        // These are carried as text, and announcing a type the writer cannot
-        // match would fail the connection.
-        for kind in [
-            ColumnKind::Decimal,
-            ColumnKind::DateTime,
-            ColumnKind::Date,
-            ColumnKind::Time,
-            ColumnKind::Blob,
-            ColumnKind::Text,
+    fn other_columns_are_announced_as_what_they_are() {
+        for (kind, announced) in [
+            (ColumnKind::Decimal, ColumnType::MYSQL_TYPE_NEWDECIMAL),
+            (ColumnKind::DateTime, ColumnType::MYSQL_TYPE_DATETIME),
+            (ColumnKind::Date, ColumnType::MYSQL_TYPE_DATE),
+            (ColumnKind::Time, ColumnType::MYSQL_TYPE_TIME),
+            (ColumnKind::Blob, ColumnType::MYSQL_TYPE_BLOB),
+            (ColumnKind::Text, ColumnType::MYSQL_TYPE_VAR_STRING),
         ] {
-            assert_eq!(mysql_column_type(kind), ColumnType::MYSQL_TYPE_VAR_STRING);
+            assert_eq!(mysql_column_type(kind), announced);
         }
+    }
+
+    #[test]
+    fn a_statement_with_its_own_variables_still_runs() {
+        assert_eq!(without_statement_variables("SET STATEMENT max_statement_time=60 FOR SELECT 1"), "SELECT 1");
+        assert_eq!(without_statement_variables("SET sql_mode='x FOR y'"), "SET sql_mode='x FOR y'");
+    }
+
+    #[test]
+    fn ddl_commits_first() {
+        for sql in ["CREATE TABLE t (a INT)", "drop table t", "ALTER TABLE t ADD b INT", "TRUNCATE t", "LOCK TABLES t WRITE"] {
+            assert!(commits_implicitly(sql), "{sql}");
+        }
+        for sql in ["CREATE TEMPORARY TABLE t (a INT)", "INSERT INTO t VALUES (1)", "UNLOCK TABLES", "SELECT 1"] {
+            assert!(!commits_implicitly(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_separate_statements_are_split() {
+        assert_eq!(split_statements("SELECT 1; SELECT ';' ;\n"), ["SELECT 1", " SELECT ';' "]);
+        assert_eq!(split_statements("CREATE PROCEDURE p() BEGIN SELECT 1; END").len(), 1);
     }
 }

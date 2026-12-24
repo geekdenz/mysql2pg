@@ -1,16 +1,16 @@
-use std::{collections::HashMap, sync::{atomic::{AtomicBool, Ordering}, OnceLock}};
+use std::{sync::{atomic::{AtomicBool, Ordering}, OnceLock}};
 use async_trait::async_trait;
 use serde::Serialize;
 use bytes::BytesMut;
-use regex::{Captures, Regex};
+use regex::Regex;
 use tokio::{net::TcpStream, sync::Mutex};
 use tokio_postgres::{
     config::Host,
-    types::{to_sql_checked, Format, IsNull, ToSql, Type},
+    types::{to_sql_checked, Format, FromSql, IsNull, ToSql, Type},
     Config as PgConfig, NoTls, SimpleQueryMessage,
 };
 
-use crate::{config::AppConfig, error::MiddlewareError};
+use crate::{config::AppConfig, error::MiddlewareError, repair::{self, Failure}};
 
 
 /// One column value, carried as bytes.
@@ -55,7 +55,9 @@ impl Serialize for FieldValue {
 /// language type, without modelling every PostgreSQL type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnKind {
-    Tiny,
+    /// A truth value, which MySQL has as an INT.
+    Bool,
+    Short,
     Int,
     BigInt,
     Double,
@@ -64,13 +66,23 @@ pub enum ColumnKind {
     Date,
     Time,
     Blob,
+    Json,
     Text,
+}
+
+/// The table column a result column comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Origin {
+    /// The table's name; its alias once the statement has been consulted.
+    pub table: String,
+    pub number: i16,
 }
 
 pub fn column_kind(ty: &Type) -> ColumnKind {
     match *ty {
-        Type::BOOL => ColumnKind::Tiny,
-        Type::INT2 | Type::INT4 => ColumnKind::Int,
+        Type::BOOL => ColumnKind::Bool,
+        Type::INT2 => ColumnKind::Short,
+        Type::INT4 => ColumnKind::Int,
         Type::INT8 => ColumnKind::BigInt,
         Type::FLOAT4 | Type::FLOAT8 => ColumnKind::Double,
         Type::NUMERIC => ColumnKind::Decimal,
@@ -78,6 +90,7 @@ pub fn column_kind(ty: &Type) -> ColumnKind {
         Type::DATE => ColumnKind::Date,
         Type::TIME => ColumnKind::Time,
         Type::BYTEA => ColumnKind::Blob,
+        Type::JSON | Type::JSONB => ColumnKind::Json,
         _ => ColumnKind::Text,
     }
 }
@@ -94,6 +107,11 @@ pub struct QueryResult {
     /// type information.
     #[serde(skip)]
     pub column_kinds: Vec<ColumnKind>,
+    /// Digits after the decimal point, per column.
+    #[serde(skip)]
+    pub decimals: Vec<u8>,
+    #[serde(skip)]
+    pub origins: Vec<Option<Origin>>,
     /// `None` represents a real SQL `NULL`, distinct from an empty string. Losing
     /// this distinction over the MySQL wire protocol makes NULL-able columns arrive
     /// at the client as `""`, which breaks client code that (correctly) expects
@@ -108,6 +126,20 @@ pub enum PgParam {
     Null,
     Text(String),
     Bytes(Vec<u8>),
+}
+
+/// The parts of `sql_mode` that change what an INSERT or UPDATE stores.
+#[derive(Clone, Copy, Debug)]
+pub struct InsertModes {
+    pub strict: bool,
+    /// Whether 0 in an AUTO_INCREMENT column asks for the next key.
+    pub zero_generates_key: bool,
+}
+
+impl Default for InsertModes {
+    fn default() -> Self {
+        Self { strict: true, zero_generates_key: true }
+    }
 }
 
 #[async_trait]
@@ -142,6 +174,9 @@ pub trait PostgresExecutor: Send + Sync {
         sql: &str,
     ) -> Result<Vec<String>, MiddlewareError>;
     async fn create_schema(&self, schema: &str) -> Result<(), MiddlewareError>;
+    /// Whether 0 in an AUTO_INCREMENT column asks for a generated key, which the
+    /// session's sql_mode decides.
+    fn set_insert_modes(&self, _modes: InsertModes) {}
     async fn drop_schema(&self, schema: &str) -> Result<(), MiddlewareError>;
 }
 
@@ -167,116 +202,7 @@ impl PostgresExecutor for TokioPostgresExecutor {
         sql: &str,
     ) -> Result<QueryResult, MiddlewareError> {
         let client = connect(&self.connection_string, schema).await?;
-
-        let sql_upper = sql.trim_start().to_uppercase();
-        let returns_rows = sql_upper.starts_with("SELECT")
-            || sql_upper.starts_with("WITH")
-            || sql_upper.starts_with("SHOW")
-            || sql_upper.starts_with("VALUES");
-
-        let result = if !returns_rows {
-            if let Some((table_name, identity_column)) = find_identity_insert_target(&client, sql).await? {
-                let wrapped_sql = wrap_insert_returning_sql(sql, &identity_column);
-                let row = client
-                    .query_one(&wrapped_sql, &[])
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(&e))))?;
-                let row_count = row.try_get::<usize, i64>(0).unwrap_or_default().max(0) as u64;
-                let last_insert_id = row.try_get::<usize, i64>(1).unwrap_or_default().max(0) as u64;
-                tracing::debug!(
-                    "captured insert id for {}.{} => row_count={} last_insert_id={}",
-                    table_name,
-                    identity_column,
-                    row_count,
-                    last_insert_id
-                );
-                Ok(QueryResult {
-                    columns: vec![],
-                    column_kinds: Vec::new(),
-                    rows: vec![],
-                    row_count,
-                    last_insert_id,
-                })
-            } else if let Some((column, wrapped_sql)) = find_last_insert_id_update_target(sql) {
-                let row = client
-                    .query_one(&wrapped_sql, &[])
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(&e))))?;
-                let row_count = row.try_get::<usize, i64>(0).unwrap_or_default().max(0) as u64;
-                let last_insert_id = row.try_get::<usize, i64>(1).unwrap_or_default().max(0) as u64;
-                tracing::debug!(
-                    "captured LAST_INSERT_ID() for column {} => row_count={} last_insert_id={}",
-                    column,
-                    row_count,
-                    last_insert_id
-                );
-                Ok(QueryResult {
-                    columns: vec![],
-                    column_kinds: Vec::new(),
-                    rows: vec![],
-                    row_count,
-                    last_insert_id,
-                })
-            } else {
-                let messages = simple_query_with_compat_retry(&client, sql)
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(&e))))?;
-                let affected = messages
-                    .into_iter()
-                    .filter_map(|message| match message {
-                        SimpleQueryMessage::CommandComplete(rows) => Some(rows),
-                        _ => None,
-                    })
-                    .sum();
-                Ok(QueryResult {
-                    columns: vec![],
-                    column_kinds: Vec::new(),
-                    rows: vec![],
-                    row_count: affected,
-                    last_insert_id: 0,
-                })
-            }
-        } else {
-            // Row-returning statements go through the extended protocol so every
-            // value arrives with its type. The simple protocol returns everything as
-            // text, which renders a `bytea` as PostgreSQL's `\x…` hex string —
-            // handing the client an ASCII blob instead of its bytes.
-            let (statement, rows) = typed_query_with_compat_retry(&client, sql)
-                .await
-                .map_err(|e| MiddlewareError::Execution(format!("query failed: {}", format_pg_error(&e))))?;
-
-            // Taken from the statement, so names survive an empty result.
-            let columns = statement
-                .columns()
-                .iter()
-                .map(|column| column.name().to_string())
-                .collect::<Vec<_>>();
-            let column_kinds = statement
-                .columns()
-                .iter()
-                .map(|column| column_kind(column.type_()))
-                .collect::<Vec<_>>();
-            let rendered_rows = rows
-                .iter()
-                .map(|row| {
-                    row.columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, column)| value_to_string(row, idx, column.type_()))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-
-            Ok(QueryResult {
-                row_count: rendered_rows.len() as u64,
-                columns,
-                column_kinds,
-                rows: rendered_rows,
-                last_insert_id: 0,
-            })
-        };
-
-        result
+        run_statement(&client, sql, None, false, InsertModes::default()).await
     }
 
     async fn execute_prepared_sql(
@@ -294,112 +220,7 @@ impl PostgresExecutor for TokioPostgresExecutor {
         params: &[PgParam],
     ) -> Result<QueryResult, MiddlewareError> {
         let client = connect(&self.connection_string, schema).await?;
-        let statement = prepare_with_compat_retry(&client, sql)
-            .await
-            .map_err(|e| MiddlewareError::Execution(format!("statement preparation failed: {}", format_pg_error(&e))))?;
-        let bind_params = params.iter().map(|param| param as &(dyn ToSql + Sync)).collect::<Vec<_>>();
-
-        let result = if statement.columns().is_empty() {
-            if let Some((table_name, identity_column)) = find_identity_insert_target(&client, sql).await? {
-                let wrapped_sql = wrap_insert_returning_sql(sql, &identity_column);
-                let wrapped_statement = client
-                    .prepare(&wrapped_sql)
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement preparation failed: {}", format_pg_error(&e))))?;
-                let row = client
-                    .query_one(&wrapped_statement, &bind_params)
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(&e))))?;
-                let row_count = row.try_get::<usize, i64>(0).unwrap_or_default().max(0) as u64;
-                let last_insert_id = row.try_get::<usize, i64>(1).unwrap_or_default().max(0) as u64;
-                tracing::debug!(
-                    "captured insert id for {}.{} => row_count={} last_insert_id={}",
-                    table_name,
-                    identity_column,
-                    row_count,
-                    last_insert_id
-                );
-                Ok(QueryResult {
-                    columns: Vec::new(),
-                    column_kinds: Vec::new(),
-                    rows: Vec::new(),
-                    row_count,
-                    last_insert_id,
-                })
-            } else if let Some((column, wrapped_sql)) = find_last_insert_id_update_target(sql) {
-                let wrapped_statement = client
-                    .prepare(&wrapped_sql)
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement preparation failed: {}", format_pg_error(&e))))?;
-                let row = client
-                    .query_one(&wrapped_statement, &bind_params)
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(&e))))?;
-                let row_count = row.try_get::<usize, i64>(0).unwrap_or_default().max(0) as u64;
-                let last_insert_id = row.try_get::<usize, i64>(1).unwrap_or_default().max(0) as u64;
-                tracing::debug!(
-                    "captured LAST_INSERT_ID() for column {} => row_count={} last_insert_id={}",
-                    column,
-                    row_count,
-                    last_insert_id
-                );
-                Ok(QueryResult {
-                    columns: Vec::new(),
-                    column_kinds: Vec::new(),
-                    rows: Vec::new(),
-                    row_count,
-                    last_insert_id,
-                })
-            } else {
-                let affected = client
-                    .execute(&statement, &bind_params)
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(&e))))?;
-                Ok(QueryResult {
-                    columns: Vec::new(),
-                    column_kinds: Vec::new(),
-                    rows: Vec::new(),
-                    row_count: affected,
-                    last_insert_id: 0,
-                })
-            }
-        } else {
-            let rows = client
-                .query(&statement, &bind_params)
-                .await
-                .map_err(|e| MiddlewareError::Execution(format!("query failed: {}", format_pg_error(&e))))?;
-            let columns = statement
-                .columns()
-                .iter()
-                .map(|column| column.name().to_string())
-                .collect::<Vec<_>>();
-            let column_kinds = statement
-                .columns()
-                .iter()
-                .map(|column| column_kind(column.type_()))
-                .collect::<Vec<_>>();
-            let rendered_rows = rows
-                .iter()
-                .map(|row| {
-                    row.columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, column)| value_to_string(row, idx, column.type_()))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-
-            Ok(QueryResult {
-                row_count: rendered_rows.len() as u64,
-                columns,
-                column_kinds,
-                rows: rendered_rows,
-                last_insert_id: 0,
-            })
-        };
-
-        drop(statement);
-        result
+        run_statement(&client, sql, Some(params), false, InsertModes::default()).await
     }
 
     async fn describe_sql(&self, sql: &str) -> Result<Vec<String>, MiddlewareError> {
@@ -413,7 +234,7 @@ impl PostgresExecutor for TokioPostgresExecutor {
     ) -> Result<Vec<String>, MiddlewareError> {
         let client = connect(&self.connection_string, schema).await?;
 
-        let messages = simple_query_with_compat_retry(&client, sql)
+        let messages = client.simple_query(sql)
             .await
             .map_err(|e| MiddlewareError::Execution(format!("query description failed: {}", format_pg_error(&e))))?;
 
@@ -442,7 +263,7 @@ impl PostgresExecutor for TokioPostgresExecutor {
         sql: &str,
     ) -> Result<Vec<String>, MiddlewareError> {
         let client = connect(&self.connection_string, schema).await?;
-        let statement = prepare_with_compat_retry(&client, sql)
+        let statement = prepare_with_compat_retry(&client, sql, false)
             .await
             .map_err(|e| MiddlewareError::Execution(format!("statement description failed: {}", format_pg_error(&e))))?;
 
@@ -492,18 +313,38 @@ pub struct SessionPostgresExecutor {
     /// and every later statement - including the repair's catalog lookup -
     /// fails with 25P02 until it is unwound.
     in_transaction: AtomicBool,
+    insert_modes: std::sync::Mutex<InsertModes>,
 }
 
 /// Does this statement open or close a transaction?
-fn transaction_state_change(sql: &str) -> Option<bool> {
-    let upper = sql.trim_start().to_ascii_uppercase();
-    if upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION") {
-        return Some(true);
+///
+/// The single definition for the whole crate: the frontend reports transaction
+/// status to the client and the executor decides whether to take a savepoint, and
+/// the two disagreeing leaves failed statements unprotected.
+pub fn transaction_state_change(sql: &str) -> Option<bool> {
+    let words = sql
+        .split(|c: char| c.is_whitespace() || c == ';')
+        .filter(|word| !word.is_empty())
+        .take(4)
+        .map(|word| word.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+    let word = |idx: usize| words.get(idx).map(String::as_str).unwrap_or_default();
+    match word(0) {
+        "BEGIN" => Some(true),
+        "START" if word(1) == "TRANSACTION" => Some(true),
+        "COMMIT" => Some(false),
+        // `ROLLBACK TO [SAVEPOINT] x` and `ROLLBACK WORK TO x` unwind part of the
+        // transaction and leave it open.
+        "ROLLBACK" if word(1) == "TO" || word(2) == "TO" => None,
+        "ROLLBACK" => Some(false),
+        _ => None,
     }
-    if upper.starts_with("COMMIT") || upper.starts_with("ROLLBACK") || upper.starts_with("END") {
-        return Some(false);
-    }
-    None
+}
+
+fn is_rollback(sql: &str) -> bool {
+    sql.trim_start()
+        .get(..8)
+        .is_some_and(|word| word.eq_ignore_ascii_case("ROLLBACK"))
 }
 
 const REPAIR_SAVEPOINT: &str = "mysql2pg_repair";
@@ -515,19 +356,53 @@ impl SessionPostgresExecutor {
             client: Mutex::new(None),
             applied_schema: Mutex::new(None),
             in_transaction: AtomicBool::new(false),
+            insert_modes: std::sync::Mutex::default(),
         }
     }
 
-    fn note_transaction_statement(&self, sql: &str) {
+    /// Record a transaction statement once PostgreSQL has accepted it.
+    async fn note_transaction_statement(&self, sql: &str) {
         if let Some(open) = transaction_state_change(sql) {
             self.in_transaction.store(open, Ordering::Relaxed);
-            if !open {
-                // SET search_path is transactional, so a rollback undoes it.
-                if let Ok(mut applied) = self.applied_schema.try_lock() {
-                    *applied = None;
-                }
-            }
         }
+        if is_rollback(sql) {
+            // SET search_path is transactional, so a rollback may undo it.
+            *self.applied_schema.lock().await = None;
+        }
+    }
+
+    /// Runs one statement on the session's connection.
+    async fn run(
+        &self,
+        schema: Option<&str>,
+        sql: &str,
+        params: Option<&[PgParam]>,
+    ) -> Result<QueryResult, MiddlewareError> {
+        let guard = self.acquire().await?;
+        let client = guard.as_ref().unwrap();
+        self.apply_schema(client, schema).await?;
+
+        let is_transaction_control = transaction_state_change(sql).is_some() || is_rollback(sql);
+        if transaction_state_change(sql) == Some(true) && self.in_transaction.load(Ordering::Relaxed) {
+            // Opening a transaction commits the one already open in MySQL;
+            // PostgreSQL only warns and stays in the old one.
+            client
+                .batch_execute("COMMIT")
+                .await
+                .map_err(|e| MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(&e))))?;
+        }
+
+        // MySQL leaves a transaction usable after a failed statement; PostgreSQL
+        // aborts it, and every later statement then fails with 25P02. Clients rely
+        // on the MySQL behaviour, so statements inside a transaction run under a
+        // savepoint. Transaction control itself must not: its savepoint would not
+        // outlive a COMMIT, and would shadow the one being rolled back to.
+        let protect = self.in_transaction.load(Ordering::Relaxed) && !is_transaction_control;
+        let result = run_statement(client, sql, params, protect, self.insert_modes()).await;
+        if result.is_ok() {
+            self.note_transaction_statement(sql).await;
+        }
+        result
     }
 
     /// Apply the session's schema, skipping the statement when it is unchanged.
@@ -548,36 +423,6 @@ impl SessionPostgresExecutor {
         }
         *applied = wanted.map(ToOwned::to_owned);
         Ok(())
-    }
-
-    /// Open a savepoint so a failed statement can be retried.
-    ///
-    /// Outside a transaction there is nothing to protect: a failure leaves the
-    /// connection usable, so the repair can retry directly.
-    async fn begin_repair_savepoint(&self, client: &tokio_postgres::Client) -> bool {
-        if !self.in_transaction.load(Ordering::Relaxed) {
-            return false;
-        }
-        client
-            .batch_execute(&format!("SAVEPOINT {REPAIR_SAVEPOINT}"))
-            .await
-            .is_ok()
-    }
-
-    async fn rollback_repair_savepoint(client: &tokio_postgres::Client, active: bool) {
-        if active {
-            let _ = client
-                .batch_execute(&format!("ROLLBACK TO SAVEPOINT {REPAIR_SAVEPOINT}"))
-                .await;
-        }
-    }
-
-    async fn release_repair_savepoint(client: &tokio_postgres::Client, active: bool) {
-        if active {
-            let _ = client
-                .batch_execute(&format!("RELEASE SAVEPOINT {REPAIR_SAVEPOINT}"))
-                .await;
-        }
     }
 
     async fn acquire(&self) -> Result<tokio::sync::MutexGuard<'_, Option<tokio_postgres::Client>>, MiddlewareError> {
@@ -602,8 +447,18 @@ impl SessionPostgresExecutor {
     }
 }
 
+impl SessionPostgresExecutor {
+    fn insert_modes(&self) -> InsertModes {
+        *self.insert_modes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 #[async_trait]
 impl PostgresExecutor for SessionPostgresExecutor {
+    fn set_insert_modes(&self, modes: InsertModes) {
+        *self.insert_modes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = modes;
+    }
+
     async fn execute_sql(&self, sql: &str) -> Result<QueryResult, MiddlewareError> {
         self.execute_sql_in_schema(None, sql).await
     }
@@ -613,132 +468,7 @@ impl PostgresExecutor for SessionPostgresExecutor {
         schema: Option<&str>,
         sql: &str,
     ) -> Result<QueryResult, MiddlewareError> {
-        self.note_transaction_statement(sql);
-        let guard = self.acquire().await?;
-        let client = guard.as_ref().unwrap();
-        self.apply_schema(client, schema).await?;
-
-        // MySQL leaves a transaction usable after a failed statement; PostgreSQL
-        // aborts it, and every later statement then fails with 25P02. Clients
-        // rely on the MySQL behaviour - Knex, for one, attempts DDL it expects
-        // may fail and carries on - so each statement inside a transaction runs
-        // under a savepoint that is rolled back if it fails. Outside a
-        // transaction there is nothing to protect and no savepoint is taken.
-        let savepoint = self.begin_repair_savepoint(client).await;
-
-        let sql_upper = sql.trim_start().to_uppercase();
-        let returns_rows = sql_upper.starts_with("SELECT")
-            || sql_upper.starts_with("WITH")
-            || sql_upper.starts_with("SHOW")
-            || sql_upper.starts_with("VALUES");
-
-        let result = if !returns_rows {
-            if let Some((table_name, identity_column)) = find_identity_insert_target(client, sql).await? {
-                let wrapped_sql = wrap_insert_returning_sql(sql, &identity_column);
-                let row = client
-                    .query_one(&wrapped_sql, &[])
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(&e))))?;
-                let row_count = row.try_get::<usize, i64>(0).unwrap_or_default().max(0) as u64;
-                let last_insert_id = row.try_get::<usize, i64>(1).unwrap_or_default().max(0) as u64;
-                tracing::debug!(
-                    "captured insert id for {}.{} => row_count={} last_insert_id={}",
-                    table_name,
-                    identity_column,
-                    row_count,
-                    last_insert_id
-                );
-                Ok(QueryResult {
-                    columns: vec![],
-                    column_kinds: Vec::new(),
-                    rows: vec![],
-                    row_count,
-                    last_insert_id,
-                })
-            } else if let Some((column, wrapped_sql)) = find_last_insert_id_update_target(sql) {
-                let row = client
-                    .query_one(&wrapped_sql, &[])
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(&e))))?;
-                let row_count = row.try_get::<usize, i64>(0).unwrap_or_default().max(0) as u64;
-                let last_insert_id = row.try_get::<usize, i64>(1).unwrap_or_default().max(0) as u64;
-                tracing::debug!(
-                    "captured LAST_INSERT_ID() for column {} => row_count={} last_insert_id={}",
-                    column,
-                    row_count,
-                    last_insert_id
-                );
-                Ok(QueryResult {
-                    columns: vec![],
-                    column_kinds: Vec::new(),
-                    rows: vec![],
-                    row_count,
-                    last_insert_id,
-                })
-            } else {
-                let messages = simple_query_with_compat_retry(&client, sql)
-                    .await
-                    .map_err(|e| MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(&e))))?;
-                let affected = messages
-                    .into_iter()
-                    .filter_map(|message| match message {
-                        SimpleQueryMessage::CommandComplete(rows) => Some(rows),
-                        _ => None,
-                    })
-                    .sum();
-                Ok(QueryResult {
-                    columns: vec![],
-                    column_kinds: Vec::new(),
-                    rows: vec![],
-                    row_count: affected,
-                    last_insert_id: 0,
-                })
-            }
-        } else {
-            // Row-returning statements go through the extended protocol so every
-            // value arrives with its type. The simple protocol returns everything as
-            // text, which renders a `bytea` as PostgreSQL's `\x…` hex string —
-            // handing the client an ASCII blob instead of its bytes.
-            let (statement, rows) = typed_query_with_compat_retry(&client, sql)
-                .await
-                .map_err(|e| MiddlewareError::Execution(format!("query failed: {}", format_pg_error(&e))))?;
-
-            // Taken from the statement, so names survive an empty result.
-            let columns = statement
-                .columns()
-                .iter()
-                .map(|column| column.name().to_string())
-                .collect::<Vec<_>>();
-            let column_kinds = statement
-                .columns()
-                .iter()
-                .map(|column| column_kind(column.type_()))
-                .collect::<Vec<_>>();
-            let rendered_rows = rows
-                .iter()
-                .map(|row| {
-                    row.columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, column)| value_to_string(row, idx, column.type_()))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-
-            Ok(QueryResult {
-                row_count: rendered_rows.len() as u64,
-                columns,
-                column_kinds,
-                rows: rendered_rows,
-                last_insert_id: 0,
-            })
-        };
-
-        match &result {
-            Ok(_) => Self::release_repair_savepoint(client, savepoint).await,
-            Err(_) => Self::rollback_repair_savepoint(client, savepoint).await,
-        }
-        result
+        self.run(schema, sql, None).await
     }
 
     async fn execute_prepared_sql(
@@ -755,53 +485,8 @@ impl PostgresExecutor for SessionPostgresExecutor {
         sql: &str,
         params: &[PgParam],
     ) -> Result<QueryResult, MiddlewareError> {
-        let guard = self.acquire().await?;
-        let client = guard.as_ref().unwrap();
-        self.apply_schema(client, schema).await?;
-
-        // Prepared statements get the same self-healing as the simple-query path:
-        // a MySQL client can rely on behaviour PostgreSQL rejects outright, and the
-        // repair needs the failure to know which column or key is at fault.
-        let mut statement_sql = sql.to_string();
-        for _ in 0..MAX_COMPAT_REPAIR_ATTEMPTS {
-            let savepoint = self.begin_repair_savepoint(client).await;
-            match execute_prepared_attempt(client, &statement_sql, params).await {
-                Ok(result) => {
-                    Self::release_repair_savepoint(client, savepoint).await;
-                    return Ok(result);
-                }
-                Err(PreparedAttemptError::Other(err)) => return Err(err),
-                Err(PreparedAttemptError::Db(err)) => {
-                    // Unwind first: inside a transaction the failure has aborted
-                    // it, and the repairs below run catalog queries.
-                    Self::rollback_repair_savepoint(client, savepoint).await;
-                    if let Some(repaired) = repair_on_conflict_target(client, &statement_sql, &err).await {
-                        statement_sql = repaired;
-                        continue;
-                    }
-                    if let Some(repaired) = supply_mysql_implicit_default(client, &statement_sql, &err).await {
-                        statement_sql = repaired;
-                        continue;
-                    }
-                    if let Some(repaired) =
-                        cast_insert_source_columns(client, &statement_sql, &err).await
-                    {
-                        statement_sql = repaired;
-                        continue;
-                    }
-                    return Err(prepared_attempt_db_error(&err));
-                }
-            }
-        }
-
-        execute_prepared_attempt(client, &statement_sql, params)
-            .await
-            .map_err(|err| match err {
-                PreparedAttemptError::Db(err) => prepared_attempt_db_error(&err),
-                PreparedAttemptError::Other(err) => err,
-            })
+        self.run(schema, sql, Some(params)).await
     }
-
 
     async fn describe_sql(&self, sql: &str) -> Result<Vec<String>, MiddlewareError> {
         self.describe_sql_in_schema(None, sql).await
@@ -816,7 +501,7 @@ impl PostgresExecutor for SessionPostgresExecutor {
         let client = guard.as_ref().unwrap();
         self.apply_schema(client, schema).await?;
 
-        let messages = simple_query_with_compat_retry(&client, sql)
+        let messages = client.simple_query(sql)
             .await
             .map_err(|e| MiddlewareError::Execution(format!("query description failed: {}", format_pg_error(&e))))?;
 
@@ -848,7 +533,8 @@ impl PostgresExecutor for SessionPostgresExecutor {
         let client = guard.as_ref().unwrap();
         self.apply_schema(client, schema).await?;
 
-        let statement = prepare_with_compat_retry(&client, sql)
+        // Describing can fail too, and must not abort the client's transaction.
+        let statement = prepare_with_compat_retry(client, sql, self.in_transaction.load(Ordering::Relaxed))
             .await
             .map_err(|e| MiddlewareError::Execution(format!("statement description failed: {}", format_pg_error(&e))))?;
 
@@ -1027,43 +713,54 @@ fn format_pg_error(err: &tokio_postgres::Error) -> String {
     err.to_string()
 }
 
+struct IdentityTarget {
+    column: String,
+    /// Position among the table's columns, for an INSERT that lists none.
+    ordinal: usize,
+    sequence: String,
+}
+
 async fn find_identity_insert_target(
     client: &tokio_postgres::Client,
     sql: &str,
-) -> Result<Option<(String, String)>, MiddlewareError> {
-    let Some(table_name) = extract_insert_table_name(sql) else {
+) -> Result<Option<IdentityTarget>, tokio_postgres::Error> {
+    let Some(table) = insert_table_reference(sql) else {
         return Ok(None);
     };
-
+    // to_regclass follows the search path, so temporary tables are found too.
     let row = client
         .query_opt(
-            "SELECT a.attname \
-             FROM pg_class cls \
-             JOIN pg_namespace ns ON ns.oid = cls.relnamespace \
-             JOIN pg_attribute a ON a.attrelid = cls.oid AND a.attnum > 0 AND NOT a.attisdropped \
-             LEFT JOIN pg_attrdef ad ON ad.adrelid = cls.oid AND ad.adnum = a.attnum \
-             WHERE ns.nspname = current_schema() \
-               AND cls.relname = $1 \
-               AND (a.attidentity IN ('a','d') OR coalesce(pg_get_expr(ad.adbin, ad.adrelid), '') LIKE 'nextval(%') \
-             ORDER BY a.attnum \
-             LIMIT 1",
-            &[&table_name],
+            "SELECT attname::text, ordinal - 1, pg_get_serial_sequence($1, attname) FROM ( \
+                 SELECT a.attname, a.attidentity, row_number() OVER (ORDER BY a.attnum) AS ordinal, \
+                        pg_get_expr(ad.adbin, ad.adrelid) AS expr \
+                 FROM pg_attribute a \
+                 LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+                 WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped) cols \
+             WHERE attidentity IN ('a', 'd') OR expr LIKE 'nextval(%' \
+             ORDER BY ordinal LIMIT 1",
+            &[&table],
         )
-        .await
-        .map_err(|e| MiddlewareError::Execution(format!("identity column lookup failed: {}", format_pg_error(&e))))?;
-
-    Ok(row.map(|row| (table_name, row.get::<usize, String>(0))))
+        .await?;
+    Ok(row.and_then(|row| {
+        Some(IdentityTarget {
+            column: row.get(0),
+            ordinal: row.get::<usize, i64>(1) as usize,
+            sequence: row.get::<usize, Option<String>>(2)?,
+        })
+    }))
 }
 
-fn extract_insert_table_name(sql: &str) -> Option<String> {
-    let pattern = regex::Regex::new(
-        r#"(?is)^\s*INSERT\s+INTO\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))(?:\s|\(|$)"#,
-    )
-    .expect("valid insert table regex");
-    let caps = pattern.captures(sql)?;
-    caps.get(1)
-        .or_else(|| caps.get(2))
-        .map(|m| m.as_str().to_string())
+/// The table an INSERT writes to, spelled as in the statement (quotes and schema
+/// included), ready for `to_regclass`.
+pub fn insert_table_reference(sql: &str) -> Option<String> {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            Regex::new(r#"(?is)^\s*INSERT\s+INTO\s+((?:"(?:[^"]|"")+"|[^\W\d][\w$]*)(?:\.(?:"(?:[^"]|"")+"|[^\W\d][\w$]*))?)(?:\s|\(|$)"#)
+                .expect("valid insert table regex")
+        })
+        .captures(sql)
+        .map(|caps| caps[1].to_string())
 }
 
 /// Detects MySQL's `UPDATE ... SET col = LAST_INSERT_ID(expr) ...` idiom, used by
@@ -1081,11 +778,15 @@ fn find_last_insert_id_update_target(sql: &str) -> Option<(String, String)> {
         r#"(?is)^\s*UPDATE\b.*\bSET\b.*?(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))\s*=\s*LAST_INSERT_ID\s*\("#,
     )
     .expect("valid LAST_INSERT_ID column regex");
-    let caps = column_re.captures(sql)?;
+    // Looked for with the values blanked out: any of them may contain the same text.
+    let blanked = crate::literals::blank_strings(sql);
+    let caps = column_re.captures(&blanked)?;
     let column = caps.get(1).or_else(|| caps.get(2))?.as_str().to_string();
 
     let unwrap_re = Regex::new(r#"(?is)LAST_INSERT_ID\s*\(\s*(.*?)\s*\)"#).expect("valid LAST_INSERT_ID unwrap regex");
-    let stripped = unwrap_re.replace(sql, |caps: &Captures<'_>| caps[1].to_string());
+    let call = unwrap_re.captures(&blanked)?;
+    let (whole, inner) = (call.get(0)?, call.get(1)?);
+    let stripped = format!("{}{}{}", &sql[..whole.start()], &sql[inner.range()], &sql[whole.end()..]);
 
     let wrapped = format!(
         "WITH updated_rows AS ({stripped} RETURNING \"{column}\") \
@@ -1095,84 +796,141 @@ fn find_last_insert_id_update_target(sql: &str) -> Option<(String, String)> {
     Some((column, wrapped))
 }
 
+/// For a multi-row INSERT, LAST_INSERT_ID() is the first key generated.
 fn wrap_insert_returning_sql(sql: &str, identity_column: &str) -> String {
     format!(
         "WITH inserted_rows AS ({sql} RETURNING \"{identity_column}\") \
-         SELECT COUNT(*)::BIGINT AS __mw_row_count__, COALESCE(MAX(\"{identity_column}\"), 0)::BIGINT AS __mw_last_insert_id__ \
+         SELECT COUNT(*)::BIGINT AS __mw_row_count__, COALESCE(MIN(\"{identity_column}\"), 0)::BIGINT AS __mw_last_insert_id__, \
+         MAX(\"{identity_column}\")::BIGINT AS __mw_highest_id__ \
          FROM inserted_rows"
     )
 }
 
-#[allow(dead_code)]
+/// A column value exactly as PostgreSQL sent it, in binary format.
+struct RawValue<'a>(&'a [u8]);
+
+impl<'a> FromSql<'a> for RawValue<'a> {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(RawValue(raw))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}
+
 /// Renders one column of a row as MySQL wire-protocol text, preserving `None` for a
 /// real SQL `NULL` rather than collapsing it into an empty string. See the `rows`
 /// field doc on [`QueryResult`] for why that distinction matters to clients.
 fn value_to_string(row: &tokio_postgres::Row, idx: usize, ty: &Type) -> Option<FieldValue> {
-    match *ty {
+    let RawValue(raw) = row.try_get::<usize, Option<RawValue<'_>>>(idx).ok().flatten()?;
+    let type_modifier = row.columns()[idx].type_modifier();
+    Some(render_value(ty, type_modifier, raw))
+}
+
+/// Decodes PostgreSQL's binary representation of `ty` into MySQL's text one.
+///
+/// Decoded by hand rather than through a Rust type per column: those types have
+/// narrower ranges than PostgreSQL's (28 digits for a decimal, no infinities for a
+/// date), and a value outside the range would silently arrive as NULL.
+fn render_value(ty: &Type, type_modifier: i32, raw: &[u8]) -> FieldValue {
+    fn int<const N: usize>(raw: &[u8]) -> [u8; N] {
+        raw.try_into().unwrap_or([0; N])
+    }
+    // MySQL prints as many fractional digits as the column declares.
+    let fraction = |micros: i64| match type_modifier {
+        1..=6 => format!(".{}", &format!("{micros:06}")[..type_modifier as usize]),
+        _ => String::new(),
+    };
+    let clock = |micros: i64| {
+        let seconds = micros / 1_000_000;
+        format!("{:02}:{:02}:{:02}{}", seconds / 3600, seconds / 60 % 60, seconds % 60, fraction(micros % 1_000_000))
+    };
+    let day = |days: i64| {
+        chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
+            .and_then(|epoch| epoch.checked_add_signed(chrono::Duration::days(days)))
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "9999-12-31".to_string())
+    };
+    let text = match *ty {
         // MySQL has no boolean type: a truth value comes back as 1 or 0. Sending
         // PostgreSQL's "true"/"false" spelling breaks clients that cast the
         // column, because in PHP and Perl the string "false" is truthy.
-        Type::BOOL => row
-            .try_get::<usize, Option<bool>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| FieldValue::from_text(if v { "1" } else { "0" })),
-        Type::INT2 => row.try_get::<usize, Option<i16>>(idx).ok().flatten().map(|v| FieldValue::from_text(v.to_string())),
-        Type::INT4 => row.try_get::<usize, Option<i32>>(idx).ok().flatten().map(|v| FieldValue::from_text(v.to_string())),
-        Type::INT8 => row.try_get::<usize, Option<i64>>(idx).ok().flatten().map(|v| FieldValue::from_text(v.to_string())),
-        Type::FLOAT4 => row.try_get::<usize, Option<f32>>(idx).ok().flatten().map(|v| FieldValue::from_text(v.to_string())),
-        Type::FLOAT8 => row.try_get::<usize, Option<f64>>(idx).ok().flatten().map(|v| FieldValue::from_text(v.to_string())),
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => row
-            .try_get::<usize, Option<String>>(idx)
-            .ok()
-            .flatten()
-            .map(FieldValue::from_text),
-        Type::JSON | Type::JSONB => row
-            .try_get::<usize, Option<serde_json::Value>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| FieldValue::from_text(v.to_string())),
-        Type::BYTEA => row
-            .try_get::<usize, Option<Vec<u8>>>(idx)
-            .ok()
-            .flatten()
-            .map(FieldValue::from_bytes),
-        // Date/time and numeric values arrive in PostgreSQL's binary format over the
-        // extended (prepared statement) protocol, so they have to be decoded into a
-        // Rust type before they can be rendered. Without these arms they fall through
-        // to the catch-all below, which cannot turn them into a String and so emits
-        // the "<unrendered>" placeholder — which downstream clients then try to parse
-        // as a date. The formats below are MySQL's, which is what clients expect.
-        Type::TIMESTAMP => row
-            .try_get::<usize, Option<chrono::NaiveDateTime>>(idx)
-            .ok()
-            .flatten()
-            .map(|value| FieldValue::from_text(value.format("%Y-%m-%d %H:%M:%S").to_string())),
-        Type::TIMESTAMPTZ => row
-            .try_get::<usize, Option<chrono::DateTime<chrono::Utc>>>(idx)
-            .ok()
-            .flatten()
-            .map(|value| FieldValue::from_text(value.naive_utc().format("%Y-%m-%d %H:%M:%S").to_string())),
-        Type::DATE => row
-            .try_get::<usize, Option<chrono::NaiveDate>>(idx)
-            .ok()
-            .flatten()
-            .map(|value| FieldValue::from_text(value.format("%Y-%m-%d").to_string())),
-        Type::TIME => row
-            .try_get::<usize, Option<chrono::NaiveTime>>(idx)
-            .ok()
-            .flatten()
-            .map(|value| FieldValue::from_text(value.format("%H:%M:%S").to_string())),
-        Type::NUMERIC => row
-            .try_get::<usize, Option<rust_decimal::Decimal>>(idx)
-            .ok()
-            .flatten()
-            .map(|value| FieldValue::from_text(value.to_string())),
-        _ => match row.try_get::<usize, Option<String>>(idx) {
-            Ok(value) => value.map(FieldValue::from_text),
-            Err(_) => Some(FieldValue::from_text("<unrendered>")),
+        Type::BOOL => if raw.first() == Some(&1) { "1" } else { "0" }.to_string(),
+        Type::INT2 => i16::from_be_bytes(int(raw)).to_string(),
+        Type::INT4 => i32::from_be_bytes(int(raw)).to_string(),
+        Type::INT8 => i64::from_be_bytes(int(raw)).to_string(),
+        Type::OID => u32::from_be_bytes(int(raw)).to_string(),
+        Type::FLOAT4 => render_float(f64::from(f32::from_be_bytes(int(raw))), f32::from_be_bytes(int(raw)).to_string()),
+        Type::FLOAT8 => {
+            let value = f64::from_be_bytes(int(raw));
+            render_float(value, value.to_string())
+        }
+        Type::NUMERIC => render_numeric(raw),
+        // jsonb is prefixed with a version byte.
+        Type::JSONB => String::from_utf8_lossy(raw.get(1..).unwrap_or_default()).into_owned(),
+        Type::TIMESTAMP | Type::TIMESTAMPTZ => match i64::from_be_bytes(int(raw)) {
+            // How the zero date is held.
+            i64::MIN => format!("0000-00-00 {}", clock(0)),
+            i64::MAX => "9999-12-31 23:59:59".to_string(),
+            micros => format!("{} {}", day(micros.div_euclid(86_400_000_000)), clock(micros.rem_euclid(86_400_000_000))),
         },
+        Type::DATE => match i32::from_be_bytes(int(raw)) {
+            i32::MIN => "0000-00-00".to_string(),
+            days => day(i64::from(days)),
+        },
+        Type::TIME => clock(i64::from_be_bytes(int(raw))),
+        Type::INTERVAL if raw.len() == 16 => {
+            let days = i64::from(i32::from_be_bytes(int(&raw[8..12])));
+            let micros = i64::from_be_bytes(int(&raw[..8])) + days * 86_400_000_000;
+            format!("{}{}", if micros < 0 { "-" } else { "" }, clock(micros.abs()))
+        }
+        // CHAR columns: MySQL strips the padding when reading.
+        Type::BPCHAR => String::from_utf8_lossy(raw).trim_end_matches(' ').to_string(),
+        Type::UUID if raw.len() == 16 => {
+            let hex = raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+        }
+        // Strings, and BYTEA, whose binary format is the bytes themselves.
+        _ => return FieldValue::from_bytes(raw.to_vec()),
+    };
+    FieldValue::from_text(text)
+}
+
+/// MySQL switches to an exponent for very large and very small doubles.
+fn render_float(value: f64, plain: String) -> String {
+    let magnitude = value.abs();
+    if magnitude != 0.0 && value.is_finite() && !(1e-15..1e15).contains(&magnitude) {
+        format!("{value:e}")
+    } else {
+        plain
     }
+}
+
+/// PostgreSQL's numeric format: base-10000 digits, a weight, a sign and a scale.
+fn render_numeric(raw: &[u8]) -> String {
+    let word = |i: usize| raw.get(i * 2..i * 2 + 2).map(|b| i16::from_be_bytes([b[0], b[1]])).unwrap_or(0);
+    let (count, weight, sign, scale) = (word(0) as usize, i32::from(word(1)), word(2) as u16, word(3) as usize);
+    if sign & 0xC000 == 0xC000 {
+        return "NULL".to_string(); // NaN or infinity: MySQL has neither
+    }
+    let digit = |i: i32| if (0..count as i32).contains(&i) { word(4 + i as usize) } else { 0 };
+    let mut out = String::new();
+    if sign == 0x4000 {
+        out.push('-');
+    }
+    if weight < 0 {
+        out.push('0');
+    } else {
+        out.push_str(&digit(0).to_string());
+        (1..=weight).for_each(|i| out.push_str(&format!("{:04}", digit(i))));
+    }
+    if scale > 0 {
+        let fraction = (0..scale.div_ceil(4) as i32).map(|i| format!("{:04}", digit(weight + 1 + i))).collect::<String>();
+        out.push('.');
+        out.push_str(&fraction[..scale]);
+    }
+    out
 }
 
 /// MySQL builtin functions that PostgreSQL has no equivalent for. Matomo (and other
@@ -1180,6 +938,10 @@ fn value_to_string(row: &tokio_postgres::Row, idx: usize, ty: &Type) -> Option<F
 /// installs matching PostgreSQL functions on startup rather than requiring a manual
 /// migration step. Each entry is `(name, CREATE OR REPLACE FUNCTION ... statement)`.
 const MYSQL_COMPAT_FUNCTIONS: &[(&str, &str)] = &[(
+    // Everything the translator's mw_* calls rely on, installed as one unit.
+    "mw_",
+    concat!(include_str!("mysql_compat.sql"), "\n", include_str!("mysql_catalog.sql")),
+), (
     "crc32",
     r#"
     CREATE OR REPLACE FUNCTION crc32(data bytea) RETURNS bigint AS $$
@@ -1380,6 +1142,9 @@ fn missing_compat_function_name(err: &tokio_postgres::Error) -> Option<&'static 
         return None;
     }
     let message = err.as_db_error()?.message().to_lowercase();
+    if ["function mw_", "function public.mw_", "procedure mw_", "\"mysql2pg", "relation \"mysql2pg"].iter().any(|m| message.contains(m)) {
+        return Some("mw_");
+    }
     MYSQL_COMPAT_FUNCTIONS
         .iter()
         .map(|(name, _)| *name)
@@ -1399,6 +1164,18 @@ async fn install_compat_function_just_in_time(client: &tokio_postgres::Client, n
     else {
         return false;
     };
+    // A call with argument types the support file does not cover also reports an
+    // undefined function; reinstalling would not help and would loop.
+    if name == "mw_" {
+        let present = client
+            .query_one("SELECT to_regprocedure('public.mw_restore_views()') IS NOT NULL", &[])
+            .await
+            .map(|row| row.get::<usize, bool>(0))
+            .unwrap_or(false);
+        if present {
+            return false;
+        }
+    }
     match client.batch_execute(statements).await {
         Ok(()) => {
             tracing::info!("just-in-time installed PostgreSQL compatibility function `{name}` after a query needed it");
@@ -1420,201 +1197,312 @@ async fn install_compat_function_just_in_time(client: &tokio_postgres::Client, n
 const MAX_COMPAT_REPAIR_ATTEMPTS: usize = 24;
 
 
-/// Prepares and runs a row-returning statement, applying the same self-healing
-/// repairs as [`simple_query_with_compat_retry`]. The prepared statement is returned
-/// alongside the rows so column names survive an empty result.
-async fn typed_query_with_compat_retry(
-    client: &tokio_postgres::Client,
-    sql: &str,
-) -> Result<(tokio_postgres::Statement, Vec<tokio_postgres::Row>), tokio_postgres::Error> {
-    let mut statement_sql = sql.to_string();
-    for _ in 0..MAX_COMPAT_REPAIR_ATTEMPTS {
-        let attempt = async {
-            let statement = client.prepare(&statement_sql).await?;
-            let rows = client.query(&statement, &[]).await?;
-            Ok::<_, tokio_postgres::Error>((statement, rows))
-        }
-        .await;
-
-        let err = match attempt {
-            Ok(result) => return Ok(result),
-            Err(err) => err,
-        };
-
-        if let Some(name) = missing_compat_function_name(&err) {
-            if install_compat_function_just_in_time(client, name).await {
-                continue;
-            }
-        }
-        if let Some(repaired) = repair_on_conflict_target(client, &statement_sql, &err).await {
-            statement_sql = repaired;
-            continue;
-        }
-        return Err(err);
-    }
-    let statement = client.prepare(&statement_sql).await?;
-    let rows = client.query(&statement, &[]).await?;
-    Ok((statement, rows))
-}
-
-async fn simple_query_with_compat_retry(
-    client: &tokio_postgres::Client,
-    sql: &str,
-) -> Result<Vec<SimpleQueryMessage>, tokio_postgres::Error> {
-    let mut statement = sql.to_string();
-    for _ in 0..MAX_COMPAT_REPAIR_ATTEMPTS {
-        let err = match client.simple_query(&statement).await {
-            Ok(messages) => return Ok(messages),
-            Err(err) => err,
-        };
-
-        if let Some(name) = missing_compat_function_name(&err) {
-            if install_compat_function_just_in_time(client, name).await {
-                continue;
-            }
-        }
-        if let Some(repaired) = repair_on_conflict_target(client, &statement, &err).await {
-            statement = repaired;
-            continue;
-        }
-        if let Some(repaired) = supply_mysql_implicit_default(client, &statement, &err).await {
-            statement = repaired;
-            continue;
-        }
-        if let Some(repaired) = cast_insert_source_columns(client, &statement, &err).await {
-            statement = repaired;
-            continue;
-        }
-        return Err(err);
-    }
-    client.simple_query(&statement).await
-}
-
-/// Supplies MySQL's implicit default for a NOT NULL column an INSERT left out.
-///
-/// MySQL accepts an INSERT that omits a NOT NULL column with no DEFAULT, storing an
-/// implicit default (`''` for strings, `0` for numbers). PostgreSQL rejects it with
-/// 23502. This is a general dialect difference, not an application quirk — any
-/// MySQL-native app can rely on it — so the column and its type are read from the
-/// error and catalog rather than being special-cased by name.
-///
-/// Only string and numeric columns are handled. MySQL's implicit default for a date
-/// is `0000-00-00`, which PostgreSQL cannot represent at all, so those are left to
-/// fail rather than silently storing a different instant.
-async fn execute_prepared_attempt(
-    client: &tokio_postgres::Client,
-    sql: &str,
-    params: &[PgParam],
-) -> Result<QueryResult, PreparedAttemptError> {
-    let statement = prepare_with_compat_retry(&client, sql)
-        .await
-        .map_err(PreparedAttemptError::Db)?;
-    let bind_params = params.iter().map(|param| param as &(dyn ToSql + Sync)).collect::<Vec<_>>();
-
-    let result = if statement.columns().is_empty() {
-        if let Some((table_name, identity_column)) = find_identity_insert_target(client, sql)
+async fn begin_repair_savepoint(client: &tokio_postgres::Client, in_transaction: bool) -> bool {
+    in_transaction
+        && client
+            .batch_execute(&format!("SAVEPOINT {REPAIR_SAVEPOINT}"))
             .await
-            .map_err(PreparedAttemptError::Other)?
-        {
-            let wrapped_sql = wrap_insert_returning_sql(sql, &identity_column);
-            let wrapped_statement = client
-                .prepare(&wrapped_sql)
-                .await
-                .map_err(PreparedAttemptError::Db)?;
-            let row = client
-                .query_one(&wrapped_statement, &bind_params)
-                .await
-                .map_err(PreparedAttemptError::Db)?;
-            let row_count = row.try_get::<usize, i64>(0).unwrap_or_default().max(0) as u64;
-            let last_insert_id = row.try_get::<usize, i64>(1).unwrap_or_default().max(0) as u64;
-            tracing::debug!(
-                "captured insert id for {}.{} => row_count={} last_insert_id={}",
-                table_name,
-                identity_column,
-                row_count,
-                last_insert_id
-            );
-            Ok(QueryResult {
-                columns: Vec::new(),
-                column_kinds: Vec::new(),
-                rows: Vec::new(),
-                row_count,
-                last_insert_id,
-            })
-        } else if let Some((column, wrapped_sql)) = find_last_insert_id_update_target(sql) {
-            let wrapped_statement = client
-                .prepare(&wrapped_sql)
-                .await
-                .map_err(PreparedAttemptError::Db)?;
-            let row = client
-                .query_one(&wrapped_statement, &bind_params)
-                .await
-                .map_err(PreparedAttemptError::Db)?;
-            let row_count = row.try_get::<usize, i64>(0).unwrap_or_default().max(0) as u64;
-            let last_insert_id = row.try_get::<usize, i64>(1).unwrap_or_default().max(0) as u64;
-            tracing::debug!(
-                "captured LAST_INSERT_ID() for column {} => row_count={} last_insert_id={}",
-                column,
-                row_count,
-                last_insert_id
-            );
-            Ok(QueryResult {
-                columns: Vec::new(),
-                column_kinds: Vec::new(),
-                rows: Vec::new(),
-                row_count,
-                last_insert_id,
-            })
-        } else {
-            let affected = client
-                .execute(&statement, &bind_params)
-                .await
-                .map_err(PreparedAttemptError::Db)?;
-            Ok(QueryResult {
-                columns: Vec::new(),
-                column_kinds: Vec::new(),
-                rows: Vec::new(),
-                row_count: affected,
-                last_insert_id: 0,
-            })
-        }
+            .is_ok()
+}
+
+async fn end_repair_savepoint(client: &tokio_postgres::Client, active: bool, succeeded: bool) {
+    if !active {
+        return;
+    }
+    let sql = if succeeded {
+        format!("RELEASE SAVEPOINT {REPAIR_SAVEPOINT}")
     } else {
-        let rows = client
-            .query(&statement, &bind_params)
-            .await
-            .map_err(PreparedAttemptError::Db)?;
-        let columns = statement
-            .columns()
-            .iter()
-            .map(|column| column.name().to_string())
-            .collect::<Vec<_>>();
-        let column_kinds = statement
-            .columns()
-            .iter()
-            .map(|column| column_kind(column.type_()))
-            .collect::<Vec<_>>();
-        let rendered_rows = rows
-            .iter()
-            .map(|row| {
-                row.columns()
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, column)| value_to_string(row, idx, column.type_()))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-
-        Ok(QueryResult {
-            row_count: rendered_rows.len() as u64,
-            columns,
-            column_kinds,
-            rows: rendered_rows,
-            last_insert_id: 0,
-        })
+        // Rolling back keeps the savepoint defined; release it as well so a long
+        // transaction does not accumulate them.
+        format!("ROLLBACK TO SAVEPOINT {REPAIR_SAVEPOINT}; RELEASE SAVEPOINT {REPAIR_SAVEPOINT}")
     };
+    if let Err(err) = client.batch_execute(&sql).await {
+        tracing::debug!("could not close repair savepoint: {}", format_pg_error(&err));
+    }
+}
 
-    drop(statement);
-    result
+/// Runs one statement, repairing and retrying it where MySQL would have accepted
+/// something PostgreSQL rejects.
+///
+/// Every statement goes through here, whichever protocol it arrived over, so a
+/// repair cannot apply to one path and be missing from another. With `protect`
+/// set each attempt runs under a savepoint, which is closed on *every* outcome:
+/// an attempt that fails and leaves early would otherwise leave the client's
+/// transaction aborted.
+async fn run_statement(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    params: Option<&[PgParam]>,
+    protect: bool,
+    modes: InsertModes,
+) -> Result<QueryResult, MiddlewareError> {
+    let mut statement = match decode_bytes_for_text(client, sql).await {
+        Some(decoded) => decoded,
+        None => sql.to_string(),
+    };
+    let mut bound = params.map(<[PgParam]>::to_vec);
+    let mut attempts = 0;
+    loop {
+        let savepoint = begin_repair_savepoint(client, protect).await;
+        let outcome = attempt_statement(client, &statement, bound.as_deref(), modes).await;
+        end_repair_savepoint(client, savepoint, outcome.is_ok()).await;
+
+        let failure = match outcome {
+            Ok(result) => return Ok(result),
+            Err(failure) => failure,
+        };
+        attempts += 1;
+        if let Some(attempted) = &failure.attempted {
+            statement = attempted.clone();
+        }
+        if failure.code() == "0A000" {
+            // DISTINCT, GROUP BY or an aggregate together with FOR UPDATE: lock the
+            // rows first, then read them. As two statements, because the second has to
+            // see what a transaction it waited for has committed.
+            if let Some((lock, positions, read)) = repair::split_locking_read(&statement) {
+                let bound_here = bound.as_deref().map(|all| positions.iter().filter_map(|&i| all.get(i).cloned()).collect::<Vec<_>>());
+                Box::pin(run_statement(client, &lock, bound_here.as_deref(), protect, modes)).await?;
+                statement = read;
+                continue;
+            }
+        }
+        if attempts <= MAX_COMPAT_REPAIR_ATTEMPTS {
+            let params = bound.as_deref_mut().unwrap_or_default();
+            if let Some(repaired) = repair_statement(client, &statement, params, &failure, modes).await {
+                tracing::debug!("retrying as `{repaired}` after {}", format_pg_error(&failure.error));
+                statement = repaired;
+                continue;
+            }
+        }
+        let mut message = format!("statement failed: {}", format_pg_error(&failure.error));
+        if failure.code() == "23505" {
+            // The name the client gave the index, which PostgreSQL knows by another.
+            if let Some(db_error) = failure.error.as_db_error() {
+                let names = client
+                    .query_opt(
+                        "SELECT public.mw_index_name(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('i', 'I')",
+                        &[&db_error.schema().unwrap_or_default(), &db_error.constraint().unwrap_or_default()],
+                    )
+                    .await;
+                if let Some(name) = names.ok().flatten().and_then(|row| row.get::<_, Option<String>>(0)) {
+                    message.push_str(&format!(" | index: {name}"));
+                }
+            }
+        }
+        return Err(MiddlewareError::Execution(message));
+    }
+}
+
+/// The statement to retry after a failure, or `None` if it is a genuine one.
+async fn repair_statement(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    params: &mut [PgParam],
+    failure: &Failure,
+    modes: InsertModes,
+) -> Option<String> {
+    let err = &failure.error;
+    // A NOT NULL column the INSERT does not mention at all.
+    if let Some(repaired) = supply_mysql_implicit_default(client, sql, err).await {
+        return Some(repaired);
+    }
+    if let Some(repaired) = repair::repair_replaced_view(sql, failure) {
+        return Some(repaired);
+    }
+    if let Some(repaired) = repair::repair_drop(sql, failure) {
+        return Some(repaired);
+    }
+    if let Some(name) = missing_compat_function_name(err) {
+        if install_compat_function_just_in_time(client, name).await {
+            return Some(sql.to_string());
+        }
+    }
+    if let Some(repaired) = repair::repair_conflict(client, sql, failure).await {
+        return Some(repaired);
+    }
+    // INSERT IGNORE adjusts values like a non-strict mode does.
+    let lenient = (!modes.strict || find_top_level_keyword(sql, "ON CONFLICT DO NOTHING").is_some()) && failure.is_unfit_value();
+    if lenient && repair::is_data_change(sql) {
+        if let Some(repaired) = cast_insert_source_columns(client, sql, failure, true).await {
+            return Some(repaired);
+        }
+        if let Some(repaired) = repair::repair_assignment_types(client, sql, failure, true).await {
+            return Some(repaired);
+        }
+    }
+    if let Some(repaired) = repair::repair_literal(sql, params, failure) {
+        return Some(repaired);
+    }
+    if let Some(repaired) = repair::repair_parameter_type(sql, failure) {
+        return Some(repaired);
+    }
+    if let Some(repaired) = repair::repair_identifier_case(client, sql, failure).await {
+        return Some(repaired);
+    }
+    if let Some(repaired) = repair::repair_branch_types(sql, failure) {
+        return Some(repaired);
+    }
+    if let Some(repaired) = cast_insert_source_columns(client, sql, failure, false).await {
+        return Some(repaired);
+    }
+    repair::repair_assignment_types(client, sql, failure, false).await
+}
+
+fn statement_returns_rows(sql: &str) -> bool {
+    let start = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+    let word = start
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+    ["SELECT", "WITH", "SHOW", "VALUES", "TABLE", "EXPLAIN"]
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+fn ok_result(row_count: u64, last_insert_id: u64) -> QueryResult {
+    QueryResult {
+        columns: Vec::new(),
+        decimals: Vec::new(),
+        origins: Vec::new(),
+        column_kinds: Vec::new(),
+        rows: Vec::new(),
+        row_count,
+        last_insert_id,
+    }
+}
+
+/// One attempt at a statement. `params` is `None` for text-protocol statements.
+async fn attempt_statement(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    params: Option<&[PgParam]>,
+    modes: InsertModes,
+) -> Result<QueryResult, Failure> {
+    let bind_params = params
+        .unwrap_or_default()
+        .iter()
+        .map(|param| param as &(dyn ToSql + Sync))
+        .collect::<Vec<_>>();
+
+    // A generated key has to be read back with RETURNING, for a real identity
+    // column and for the `SET col = LAST_INSERT_ID(expr)` idiom alike.
+    let identity = find_identity_insert_target(client, sql).await?;
+    let mut generated = None;
+    let mut explicit_key = false;
+    if let Some(identity) = &identity {
+        (generated, explicit_key) =
+            repair::generate_identity_values(sql, &identity.column, identity.ordinal, &identity.sequence, modes.zero_generates_key);
+    }
+    let sql = generated.as_deref().unwrap_or(sql);
+    let returning = match &identity {
+        Some(identity) => Some(wrap_insert_returning_sql(sql, &identity.column)),
+        None => find_last_insert_id_update_target(sql).map(|(_, wrapped)| wrapped),
+    };
+    if let Some(wrapped) = returning {
+        let row = client.query_one(&wrapped, &bind_params).await.map_err(|error| Failure {
+            offset: wrapped.find(sql).unwrap_or(0),
+            attempted: generated.clone(),
+            error,
+        })?;
+        let row_count = row.try_get::<usize, i64>(0).unwrap_or_default().max(0) as u64;
+        let last_insert_id = row.try_get::<usize, i64>(1).unwrap_or_default().max(0) as u64;
+        if let (Some(identity), true) = (&identity, explicit_key) {
+            // MySQL moves AUTO_INCREMENT past an explicit key. A PostgreSQL sequence
+            // stays put, and the next generated key would collide.
+            let highest = row.try_get::<usize, i64>(2).unwrap_or_default();
+            if highest > 0 {
+                client
+                    .execute(
+                        "SELECT setval($1::text::regclass, $2) WHERE $2 > COALESCE(pg_sequence_last_value($1::text::regclass), 0)",
+                        &[&identity.sequence, &highest],
+                    )
+                    .await?;
+            }
+        }
+        return Ok(ok_result(row_count, last_insert_id));
+    }
+
+    // DDL may translate to several statements, which only the simple protocol
+    // accepts. Anything returning rows needs the extended protocol instead: the
+    // simple one sends everything as text, which renders a `bytea` as `\x…` hex.
+    if bind_params.is_empty() && !statement_returns_rows(sql) {
+        let affected = client
+            .simple_query(sql)
+            .await?
+            .into_iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::CommandComplete(rows) => Some(rows),
+                _ => None,
+            })
+            .sum();
+        return Ok(ok_result(affected, 0));
+    }
+
+    let statement = client.prepare(sql).await?;
+    if statement.columns().is_empty() {
+        let affected = client.execute(&statement, &bind_params).await?;
+        return Ok(ok_result(affected, 0));
+    }
+
+    let rows = client.query(&statement, &bind_params).await?;
+    let rendered_rows = rows
+        .iter()
+        .map(|row| {
+            row.columns()
+                .iter()
+                .enumerate()
+                .map(|(idx, column)| value_to_string(row, idx, column.type_()))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let origins = column_origins(client, statement.columns()).await;
+    // Columns come from the statement, so names survive an empty result.
+    Ok(QueryResult {
+        columns: statement.columns().iter().map(|c| c.name().to_string()).collect(),
+        column_kinds: statement.columns().iter().map(|c| column_kind(c.type_())).collect(),
+        decimals: statement.columns().iter().map(|c| decimals(c.type_(), c.type_modifier())).collect(),
+        origins,
+        row_count: rendered_rows.len() as u64,
+        rows: rendered_rows,
+        last_insert_id: 0,
+    })
+}
+
+fn decimals(ty: &Type, type_modifier: i32) -> u8 {
+    match *ty {
+        // "Not a fixed number of them".
+        Type::FLOAT4 | Type::FLOAT8 => 31,
+        Type::TIMESTAMP | Type::TIMESTAMPTZ | Type::TIME if (1..=6).contains(&type_modifier) => type_modifier as u8,
+        Type::NUMERIC if type_modifier >= 4 => ((type_modifier - 4) & 0x7ff).min(38) as u8,
+        _ => 0,
+    }
+}
+
+/// Where the columns of a result come from. Clients that nest or qualify results by
+/// table need it.
+async fn column_origins(client: &tokio_postgres::Client, columns: &[tokio_postgres::Column]) -> Vec<Option<Origin>> {
+    static NAMES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u32, String>>> = std::sync::LazyLock::new(Default::default);
+    let names = || NAMES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut unknown = {
+        let names = names();
+        columns.iter().filter_map(|c| c.table_oid()).filter(|oid| !names.contains_key(oid)).collect::<Vec<_>>()
+    };
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        unknown.dedup();
+        if let Ok(rows) = client.query("SELECT oid, relname::text FROM pg_class WHERE oid = ANY($1)", &[&unknown]).await {
+            let mut names = names();
+            if names.len() > 10_000 {
+                names.clear();
+            }
+            names.extend(rows.iter().map(|row| (row.get::<_, u32>(0), row.get::<_, String>(1))));
+        }
+    }
+    let names = names();
+    columns
+        .iter()
+        .map(|c| Some(Origin { table: names.get(&c.table_oid()?)?.clone(), number: c.column_id()? }))
+        .collect()
 }
 
 /// Split a SQL fragment on its top-level commas, ignoring those inside
@@ -1658,24 +1546,11 @@ fn find_top_level_keyword(fragment: &str, keyword: &str) -> Option<usize> {
             b')' if !in_single && !in_double => depth -= 1,
             _ => {}
         }
-        if !in_single && !in_double && depth == 0 && upper[idx..].starts_with(keyword) {
+        if !in_single && !in_double && depth == 0 && upper.as_bytes()[idx..].starts_with(keyword.as_bytes()) {
             return Some(idx);
         }
     }
     None
-}
-
-/// Strip a trailing `AS alias` from a projection, returning (expression, alias).
-fn split_projection_alias(projection: &str) -> (String, String) {
-    let trimmed = projection.trim();
-    if let Some(pos) = find_top_level_keyword(trimmed, " AS ") {
-        let expr = trimmed[..pos].trim().to_string();
-        let alias = trimmed[pos..].to_string();
-        if !expr.is_empty() {
-            return (expr, alias);
-        }
-    }
-    (trimmed.to_string(), String::new())
 }
 
 /// Cast an INSERT's source columns to the types the target columns expect.
@@ -1696,134 +1571,172 @@ fn split_projection_alias(projection: &str) -> (String, String) {
 async fn cast_insert_source_columns(
     client: &tokio_postgres::Client,
     sql: &str,
-    err: &tokio_postgres::Error,
+    failure: &Failure,
+    lenient: bool,
 ) -> Option<String> {
-    const SOURCE_ALIAS: &str = "mysql2pg_source";
-
-    let db_error = err.as_db_error()?;
-    if db_error.code().code() != "42804" {
-        return None;
-    }
-
-    static MISMATCH: OnceLock<Regex> = OnceLock::new();
-    let pattern = MISMATCH.get_or_init(|| {
-        Regex::new(r#"(?i)column "([^"]+)" is of type .+ but expression is of type "#)
-            .expect("valid datatype mismatch regex")
-    });
-    if !pattern.is_match(db_error.message()) {
-        return None;
-    }
-
+    let db_error = failure.error.as_db_error()?;
+    let mismatch = db_error.code().code() == "42804"
+        && db_error.message().starts_with("column \"")
+        && db_error.message().contains("but expression is of type");
     // Already wrapped: stop rather than nest wrappers forever.
+    if !(mismatch || lenient) {
+        return None;
+    }
+    rewrite_insert_source(client, sql, if lenient { Convert::Fit } else { Convert::Assign }).await
+}
+
+const SOURCE_ALIAS: &str = "mysql2pg_source";
+
+/// How to convert the values of an INSERT to the types of its columns.
+#[derive(Clone, Copy, PartialEq)]
+enum Convert {
+    Assign,
+    Fit,
+    /// Only binary strings on their way into text columns.
+    DecodeBytes,
+}
+
+/// PostgreSQL does convert BYTEA to text on assignment, to `\\x41` for an `A`. MySQL
+/// stores the bytes. This has to happen before the statement runs: nothing fails.
+async fn decode_bytes_for_text(client: &tokio_postgres::Client, sql: &str) -> Option<String> {
+    if !repair::is_data_change(sql) {
+        return None;
+    }
+    if sql.contains("decode('") {
+        let mut decoded = rewrite_insert_source(client, sql, Convert::DecodeBytes).await;
+        if let Some(assigned) = repair::decode_assigned_bytes(client, decoded.as_deref().unwrap_or(sql)).await {
+            decoded = Some(assigned);
+        }
+        if decoded.is_some() {
+            return decoded;
+        }
+    }
+    let selects = sql.get(..6).is_some_and(|word| word.eq_ignore_ascii_case("INSERT")) && find_top_level_keyword(sql, "VALUES").is_none();
+    if selects { rewrite_insert_source(client, sql, Convert::DecodeBytes).await } else { None }
+}
+
+async fn rewrite_insert_source(client: &tokio_postgres::Client, sql: &str, convert: Convert) -> Option<String> {
     if sql.contains(SOURCE_ALIAS) {
         return None;
     }
-
+    let lenient = convert == Convert::Fit;
+    let table = insert_table_reference(sql)?;
     let insert_pos = find_top_level_keyword(sql, "INSERT INTO")?;
-    let after_insert = insert_pos + "INSERT INTO".len();
-    let list_open = sql[after_insert..].find('(')? + after_insert;
-    let table_ref = sql[after_insert..list_open].trim();
-    let list_close = matching_paren(sql, list_open)?;
-    let column_list = &sql[list_open + 1..list_close];
-
-    let columns = split_top_level_commas(column_list)
-        .into_iter()
-        .map(|(start, end)| column_list[start..end].trim().trim_matches('"').to_string())
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>();
-    if columns.is_empty() {
-        return None;
-    }
+    let after_table = insert_pos + sql[insert_pos..].find(&table)? + table.len();
+    let rest = &sql[after_table..];
+    let all = repair::table_columns(client, &table).await?;
+    let has_list = rest.trim_start().starts_with('(') && !rest.trim_start()[1..].trim_start().to_ascii_uppercase().starts_with("SELECT");
+    let (columns, source_from) = if has_list {
+        let open = after_table + rest.find('(')?;
+        let close = matching_paren(sql, open)?;
+        let columns = split_top_level_commas(&sql[open + 1..close])
+            .into_iter()
+            .map(|(start, end)| {
+                let name = sql[open + 1..close][start..end].trim();
+                let folded = if name.starts_with('"') { name.trim_matches('"').to_string() } else { name.to_lowercase() };
+                all.iter().find(|c| c.name == folded)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (columns, close + 1)
+    } else {
+        (all.iter().collect(), after_table)
+    };
 
     // Clauses that must stay outside the wrapper.
-    let source_region = &sql[list_close + 1..];
+    let source_region = &sql[source_from..];
     let tail_offset = ["ON CONFLICT", "RETURNING"]
         .iter()
         .filter_map(|keyword| find_top_level_keyword(source_region, keyword))
         .min();
-    let (source, tail) = match tail_offset {
-        Some(offset) => (&source_region[..offset], &source_region[offset..]),
-        None => (source_region, ""),
-    };
+    let (source, tail) = source_region.split_at(tail_offset.unwrap_or(source_region.len()));
     let source = source.trim();
     if source.is_empty() {
         return None;
     }
 
-    let types = insert_target_column_types(client, table_ref, &columns).await?;
-
+    let names = columns.iter().map(|c| quote_pg_ident(&c.name)).collect::<Vec<_>>();
+    if source.get(..6).is_some_and(|word| word.eq_ignore_ascii_case("VALUES")) {
+        // Each value on its own: as one derived table the rows would have to agree on
+        // types, and DEFAULT would not be allowed.
+        const MARKER: &str = "/* mysql2pg_cells */";
+        if sql.contains(MARKER) || sql.contains("mw_fit_") {
+            return None;
+        }
+        let mut changed = convert != Convert::DecodeBytes;
+        let mut rows = Vec::new();
+        for (start, end) in split_top_level_commas(&source[6..]) {
+            let row = source[6..][start..end].trim();
+            let cells = row.strip_prefix('(')?.strip_suffix(')')?;
+            let ranges = split_top_level_commas(cells);
+            if ranges.len() != columns.len() {
+                return None;
+            }
+            let cells = ranges.into_iter().zip(&columns).map(|((start, end), column)| {
+                let value = cells[start..end].trim();
+                match value {
+                    _ if value.eq_ignore_ascii_case("DEFAULT") => value.to_string(),
+                    _ if convert == Convert::DecodeBytes => {
+                        let decode = value.starts_with("decode('") && column.is_text();
+                        changed |= decode;
+                        if decode { format!("mw_text({value})") } else { value.to_string() }
+                    }
+                    _ if lenient => repair::fit(value, column),
+                    _ => repair::assign(value, &column.data_type),
+                }
+            });
+            rows.push(format!("({})", cells.collect::<Vec<_>>().join(", ")));
+        }
+        if !changed {
+            return None;
+        }
+        // The marker says that the types have been seen to.
+        let marker = if convert == Convert::DecodeBytes { "" } else { MARKER };
+        return Some(format!("INSERT INTO {table} ({}) {marker} VALUES {} {}", names.join(", "), rows.join(", "), tail.trim()).trim_end().to_string());
+    }
+    if convert == Convert::DecodeBytes {
+        let selected = client.prepare(source).await.ok()?;
+        let decode = selected.columns().iter().zip(&columns).any(|(from, to)| *from.type_() == Type::BYTEA && to.is_text());
+        if !decode {
+            return None;
+        }
+    }
     let projection = columns
         .iter()
-        .map(|column| match types.get(column) {
-            Some(ty) => format!("CAST({}.{} AS {})", quote_pg_ident(SOURCE_ALIAS), quote_pg_ident(column), ty),
-            None => format!("{}.{}", quote_pg_ident(SOURCE_ALIAS), quote_pg_ident(column)),
+        .zip(&names)
+        .map(|(column, name)| {
+            let value = format!("{}.{name}", quote_pg_ident(SOURCE_ALIAS));
+            if lenient { repair::fit(&value, column) } else { repair::assign(&value, &column.data_type) }
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let alias_columns = columns
-        .iter()
-        .map(|column| quote_pg_ident(column))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let repaired = format!(
-        "INSERT INTO {table_ref} ({column_list}) SELECT {projection} FROM ( {source} ) AS {}({alias_columns}){}{}",
-        quote_pg_ident(SOURCE_ALIAS),
-        if tail.is_empty() { "" } else { " " },
-        tail.trim()
-    );
-
-    tracing::debug!("wrapped INSERT source in casts for {}", table_ref);
-    Some(repaired)
+    let names = names.join(", ");
+    tracing::debug!("wrapped INSERT source in casts for {table}");
+    Some(
+        format!(
+            "INSERT INTO {table} ({names}) SELECT {projection} FROM ( {source} ) AS {}({names}) {}",
+            quote_pg_ident(SOURCE_ALIAS),
+            tail.trim()
+        )
+        .trim_end()
+        .to_string(),
+    )
 }
 
 fn quote_pg_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Column types for the named columns of an INSERT's target table.
-async fn insert_target_column_types(
-    client: &tokio_postgres::Client,
-    table_ref: &str,
-    columns: &[String],
-) -> Option<HashMap<String, String>> {
-    let rows = client
-        .query(
-            "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) \
-             FROM pg_attribute a \
-             WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped",
-            &[&table_ref],
-        )
-        .await
-        .ok()?;
 
-    let mut types = HashMap::new();
-    for row in rows {
-        let name: String = row.try_get(0).ok()?;
-        let ty: String = row.try_get(1).ok()?;
-        if columns.iter().any(|column| column == &name) {
-            types.insert(name, ty);
-        }
-    }
-
-    if types.is_empty() {
-        None
-    } else {
-        Some(types)
-    }
-}
-
-/// Keeps a prepared-statement failure's structured PostgreSQL error so the
-/// repair paths can read the offending table, column or constraint from it.
-enum PreparedAttemptError {
-    Db(tokio_postgres::Error),
-    Other(MiddlewareError),
-}
-
-fn prepared_attempt_db_error(err: &tokio_postgres::Error) -> MiddlewareError {
-    MiddlewareError::Execution(format!("statement failed: {}", format_pg_error(err)))
-}
-
+/// Supplies MySQL's implicit default for a NOT NULL column an INSERT left out.
+///
+/// MySQL accepts an INSERT that omits a NOT NULL column with no DEFAULT, storing an
+/// implicit default (`''` for strings, `0` for numbers). PostgreSQL rejects it with
+/// 23502. This is a general dialect difference, not an application quirk — any
+/// MySQL-native app can rely on it — so the column and its type are read from the
+/// error and catalog rather than being special-cased by name.
+///
+/// The implicit default for a date is `0000-00-00`, which is held as `-infinity` and
+/// rendered back as the zero date (see `render_value`).
 async fn supply_mysql_implicit_default(
     client: &tokio_postgres::Client,
     sql: &str,
@@ -1880,6 +1793,10 @@ fn mysql_implicit_default_literal(data_type: &str) -> Option<&'static str> {
     if normalized.starts_with("bytea") {
         return Some("''::bytea");
     }
+    // The zero date.
+    if normalized.starts_with("timestamp") || normalized.starts_with("date") {
+        return Some("'-infinity'");
+    }
     None
 }
 
@@ -1889,6 +1806,14 @@ fn mysql_implicit_default_literal(data_type: &str) -> Option<&'static str> {
 fn insert_column_with_value(sql: &str, column: &str, value: &str) -> Option<String> {
     let columns_open = sql.find('(')?;
     let columns_close = matching_paren(sql, columns_open)?;
+    let named = |(start, end): (usize, usize)| {
+        let name = sql[columns_open + 1..columns_close][start..end].trim();
+        if name.starts_with('"') { name.trim_matches('"') == column } else { name.eq_ignore_ascii_case(column) }
+    };
+    let has_list = !sql[..columns_open].to_ascii_uppercase().contains("VALUES");
+    if !has_list || split_top_level_commas(&sql[columns_open + 1..columns_close]).into_iter().any(named) {
+        return None;
+    }
     let values_keyword = sql[columns_close..].to_ascii_uppercase().find("VALUES")? + columns_close;
 
     let mut out = String::with_capacity(sql.len() + column.len() + value.len() + 8);
@@ -1948,84 +1873,33 @@ fn matching_paren(sql: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// Retargets `ON CONFLICT (...)` at the table's real primary key.
-///
-/// Translating MySQL's `ON DUPLICATE KEY UPDATE` needs a conflict target, but which
-/// key a duplicate would violate is a property of the schema, which the translator
-/// cannot see — it guesses from the statement alone. When that guess doesn't match a
-/// real unique constraint PostgreSQL raises 42P10, and the primary key is then read
-/// from the catalog and substituted. Doing this only on failure keeps the extra
-/// lookup off the common path.
-async fn repair_on_conflict_target(
-    client: &tokio_postgres::Client,
-    sql: &str,
-    err: &tokio_postgres::Error,
-) -> Option<String> {
-    if err.code() != Some(&tokio_postgres::error::SqlState::INVALID_COLUMN_REFERENCE) {
-        return None;
-    }
-    let table_name = extract_insert_table_name(sql)?;
-    let rows = client
-        .query(
-            "SELECT a.attname \
-             FROM pg_index i \
-             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
-             WHERE i.indrelid = to_regclass($1) AND i.indisprimary \
-             ORDER BY array_position(i.indkey, a.attnum)",
-            &[&table_name],
-        )
-        .await
-        .ok()?;
-    let key_columns = rows
-        .iter()
-        .filter_map(|row| row.try_get::<usize, String>(0).ok())
-        .collect::<Vec<_>>();
-    if key_columns.is_empty() {
-        return None;
-    }
-
-    let target = key_columns
-        .iter()
-        .map(|column| quote_ident(column))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let conflict_re = Regex::new(r"(?is)ON\s+CONFLICT\s*\([^)]*\)").ok()?;
-    if !conflict_re.is_match(sql) {
-        return None;
-    }
-    let repaired = conflict_re
-        .replace(sql, format!("ON CONFLICT ({target})").as_str())
-        .into_owned();
-    tracing::info!(
-        "retargeted ON CONFLICT at {}'s primary key ({}) after PostgreSQL rejected the inferred target",
-        table_name,
-        key_columns.join(", ")
-    );
-    Some(repaired)
-}
-
 async fn prepare_with_compat_retry(
     client: &tokio_postgres::Client,
     sql: &str,
+    protect: bool,
 ) -> Result<tokio_postgres::Statement, tokio_postgres::Error> {
-    match client.prepare(sql).await {
-        Ok(statement) => Ok(statement),
-        Err(err) => {
-            if let Some(name) = missing_compat_function_name(&err) {
-                if install_compat_function_just_in_time(client, name).await {
-                    return client.prepare(sql).await;
-                }
-            }
-            Err(err)
+    let mut statement = sql.to_string();
+    for attempt in 0.. {
+        let savepoint = begin_repair_savepoint(client, protect).await;
+        let prepared = client.prepare(&statement).await;
+        end_repair_savepoint(client, savepoint, prepared.is_ok()).await;
+        let failure = match prepared {
+            Ok(prepared) => return Ok(prepared),
+            Err(err) => Failure::from(err),
+        };
+        match repair_statement(client, &statement, &mut [], &failure, InsertModes::default()).await {
+            Some(repaired) if attempt < MAX_COMPAT_REPAIR_ATTEMPTS => statement = repaired,
+            _ => return Err(failure.error),
         }
     }
+    unreachable!("the loop only ends by returning")
 }
 
 /// Installs PostgreSQL equivalents for MySQL builtin functions that MySQL-native
 /// applications rely on (e.g. Matomo's `CRC32()` action-lookup queries). Runs on
 /// every startup; each statement is `CREATE OR REPLACE`, so this is idempotent and
 /// safe to repeat. A failure here (e.g. insufficient privileges) is logged but does
-/// not stop the middleware from serving: [`simple_query_with_compat_retry`] and
+/// not stop the middleware from serving: [`run_statement`] and
 /// [`prepare_with_compat_retry`] install the same functions just-in-time on first use.
 pub async fn install_mysql_compat_functions(executor: &dyn PostgresExecutor) {
     for (name, statements) in MYSQL_COMPAT_FUNCTIONS {
@@ -2069,7 +1943,7 @@ mod tests {
     use bytes::BytesMut;
     use tokio_postgres::types::{Format, IsNull, ToSql, Type};
 
-    use super::{extract_insert_table_name, find_last_insert_id_update_target, PgParam};
+    use super::{insert_table_reference, find_last_insert_id_update_target, PgParam};
 
     #[test]
     fn rewrites_matomo_sequence_last_insert_id_update() {
@@ -2092,63 +1966,47 @@ mod tests {
     #[test]
     fn extract_insert_table_name_supports_quoted_identifiers() {
         assert_eq!(
-            extract_insert_table_name(r#"INSERT INTO "site" ("name") VALUES ($1)"#).as_deref(),
-            Some("site")
+            insert_table_reference(r#"INSERT INTO "my site"."Page" ("name") VALUES ($1)"#).as_deref(),
+            Some(r#""my site"."Page""#)
         );
     }
 
     #[test]
     fn extract_insert_table_name_supports_unquoted_identifiers() {
         assert_eq!(
-            extract_insert_table_name("INSERT INTO site (name) VALUES ($1)").as_deref(),
+            insert_table_reference("INSERT INTO site (name) VALUES ($1)").as_deref(),
             Some("site")
         );
     }
 
     #[test]
-    fn renders_every_type_matomo_reads_over_prepared_statements() {
-        // Guards against the "<unrendered>" placeholder regression: over the extended
-        // protocol these types arrive in binary form, and a type this function does
-        // not decode is emitted as a placeholder that clients then try to parse as a
-        // date. Each type here must have an explicit arm in `value_to_string`.
-        for ty in [
-            Type::TIMESTAMP,
-            Type::TIMESTAMPTZ,
-            Type::DATE,
-            Type::TIME,
-            Type::NUMERIC,
-        ] {
-            assert!(
-                value_to_string_has_explicit_arm(&ty),
-                "{ty} falls through to the <unrendered> placeholder"
-            );
-        }
+    fn renders_binary_values_as_mysql_text() {
+        let text = |ty: Type, modifier: i32, raw: &[u8]| super::render_value(&ty, modifier, raw).to_lossy_string();
+        let micros = 86_400_000_000i64 + 3_661_250_000;
+        assert_eq!(text(Type::TIMESTAMP, -1, &micros.to_be_bytes()), "2000-01-02 01:01:01");
+        assert_eq!(text(Type::TIMESTAMP, 3, &micros.to_be_bytes()), "2000-01-02 01:01:01.250");
+        assert_eq!(text(Type::TIMESTAMP, 0, &i64::MIN.to_be_bytes()), "0000-00-00 00:00:00");
+        assert_eq!(text(Type::DATE, -1, &(-1i32).to_be_bytes()), "1999-12-31");
+        assert_eq!(text(Type::BOOL, -1, &[1]), "1");
+        assert_eq!(text(Type::JSONB, -1, b"\x01{}"), "{}");
+        assert_eq!(text(Type::BYTEA, -1, b"abc"), "abc");
     }
 
-    /// Mirrors the match in [`value_to_string`]; kept in sync deliberately so adding a
-    /// type to one without the other fails the test above.
-    fn value_to_string_has_explicit_arm(ty: &Type) -> bool {
-        matches!(
-            *ty,
-            Type::BOOL
-                | Type::INT2
-                | Type::INT4
-                | Type::INT8
-                | Type::FLOAT4
-                | Type::FLOAT8
-                | Type::TEXT
-                | Type::VARCHAR
-                | Type::BPCHAR
-                | Type::NAME
-                | Type::JSON
-                | Type::JSONB
-                | Type::BYTEA
-                | Type::TIMESTAMP
-                | Type::TIMESTAMPTZ
-                | Type::DATE
-                | Type::TIME
-                | Type::NUMERIC
-        )
+    #[test]
+    fn renders_numerics_beyond_the_range_of_a_rust_decimal() {
+        let numeric = |weight: i16, sign: u16, scale: i16, digits: &[i16]| {
+            let mut raw = Vec::new();
+            for word in [digits.len() as i16, weight, sign as i16, scale] {
+                raw.extend(word.to_be_bytes());
+            }
+            digits.iter().for_each(|d| raw.extend(d.to_be_bytes()));
+            super::render_numeric(&raw)
+        };
+        assert_eq!(numeric(0, 0, 2, &[12, 3400]), "12.34");
+        assert_eq!(numeric(-1, 0x4000, 3, &[50]), "-0.005");
+        assert_eq!(numeric(1, 0, 0, &[1]), "10000");
+        assert_eq!(numeric(9, 0, 0, &[1; 10]), "1000100010001000100010001000100010001");
+        assert_eq!(numeric(0, 0, 0, &[]), "0");
     }
 
     #[test]

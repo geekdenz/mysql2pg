@@ -1,0 +1,37 @@
+# Runs the example applications without access to the internet or to this machine:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.isolated.yml --profile wordpress up -d
+#
+# Building the images still needs the internet; do that first, with `build`.
+#
+# Ports of a container in an isolated network cannot be published, so `front` passes
+# connections from localhost on to the applications. Needs Docker 28 or newer.
+networks:
+  default:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  front: {}
+
+configs:
+  front:
+    content: |
+      events {}
+      stream {
+        resolver 127.0.0.11 valid=5s;
+        map $$server_port $$application { 8084 bookstack:80; 8085 ghost:2368; 8086 wordpress:80; }
+        server { listen 8084; listen 8085; listen 8086; proxy_pass $$application; }
+      }
+
+services:
+  front:
+    image: nginx:stable-alpine
+    networks: [default, front]
+    configs:
+      - source: front
+        target: /etc/nginx/nginx.conf
+    ports:
+      - "127.0.0.1:${FRONT_BOOKSTACK_PORT:-8084}:8084"
+      - "127.0.0.1:${FRONT_GHOST_PORT:-8085}:8085"
+      - "127.0.0.1:${FRONT_WORDPRESS_PORT:-8086}:8086"
+    restart: unless-stopped

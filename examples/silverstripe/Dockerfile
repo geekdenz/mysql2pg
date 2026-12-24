@@ -30,8 +30,14 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
 
 WORKDIR /var/www/html
 
+# Composer refuses to install releases with open security advisories, which by now is
+# every release of the 4.x and 5.x lines. They are here to test the MySQL connectors
+# those lines ship, never to be deployed, so compose allows them for this one step.
+ARG BLOCK_INSECURE_PACKAGES=1
+
 # The full CMS recipe; installing at build time keeps container start fast.
-RUN composer create-project --no-interaction --no-progress --prefer-dist \
+RUN COMPOSER_POLICY_ADVISORIES_BLOCK=${BLOCK_INSECURE_PACKAGES} \
+    composer create-project --no-interaction --no-progress --prefer-dist \
         "silverstripe/installer:${SILVERSTRIPE_VERSION}" /var/www/html
 
 RUN composer show silverstripe/framework 2>/dev/null \

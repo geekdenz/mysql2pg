@@ -83,6 +83,8 @@ services:
       args:
         PHP_VERSION: ${SILVERSTRIPE_PHP_VERSION:-8.1}
         SILVERSTRIPE_VERSION: ${SILVERSTRIPE_VERSION:-^4.13}
+        # Test fixture only; see the Dockerfile.
+        BLOCK_INSECURE_PACKAGES: "0"
     profiles: ["silverstripe"]
     environment:
       SS_DATABASE_CLASS: ${SS_DATABASE_CLASS:-MySQLPDODatabase}
@@ -111,6 +113,8 @@ services:
       args:
         PHP_VERSION: ${SILVERSTRIPE5_PHP_VERSION:-8.3}
         SILVERSTRIPE_VERSION: ${SILVERSTRIPE5_VERSION:-^5.4}
+        # Test fixture only; see the Dockerfile.
+        BLOCK_INSECURE_PACKAGES: "0"
     profiles: ["silverstripe5"]
     environment:
       SS_DATABASE_CLASS: MySQLDatabase
@@ -190,6 +194,8 @@ services:
       database__connection__user: ${GHOST_DB_USER:-anyuser}
       database__connection__password: ${GHOST_DB_PASS:-matomo}
       database__connection__database: ${GHOST_DB_NAME:-ghost}
+      # A login from a new device waits for a code sent by mail, and there is no mail.
+      security__staffDeviceVerification: "false"
     ports:
       - "${GHOST_PORT:-8085}:2368"
     depends_on:
@@ -200,8 +206,46 @@ services:
     volumes:
       - ghost_content:/var/lib/ghost/content
 
+  # WordPress with its stock mysqli driver, and WP-CLI to operate it.
+  wordpress:
+    image: wordpress:${WORDPRESS_VERSION:-6-apache}
+    profiles: ["wordpress"]
+    environment: &wordpress_environment
+      WORDPRESS_DB_HOST: ${WORDPRESS_DB_HOST:-middleware:3306}
+      WORDPRESS_DB_USER: ${WORDPRESS_DB_USER:-anyuser}
+      WORDPRESS_DB_PASSWORD: ${WORDPRESS_DB_PASS:-matomo}
+      WORDPRESS_DB_NAME: ${WORDPRESS_DB_NAME:-wordpress}
+      WORDPRESS_DEBUG: "1"
+      # Errors go to the container's log, where the smoke test looks for them.
+      WORDPRESS_CONFIG_EXTRA: |
+        define('WP_DEBUG_DISPLAY', false);
+        define('WP_DEBUG_LOG', '/dev/stderr');
+        define('DISABLE_WP_CRON', true);
+        define('AUTOMATIC_UPDATER_DISABLED', true);
+    ports:
+      - "${WORDPRESS_PORT:-8086}:80"
+    depends_on:
+      middleware:
+        condition: service_started
+    volumes:
+      - wordpress_files:/var/www/html
+
+  wordpress-cli:
+    image: wordpress:${WORDPRESS_CLI_VERSION:-cli}
+    profiles: ["wordpress-cli"]
+    user: "33:33"
+    environment:
+      <<: *wordpress_environment
+      WP_CLI_CACHE_DIR: /tmp/wp-cli
+    depends_on:
+      middleware:
+        condition: service_started
+    volumes:
+      - wordpress_files:/var/www/html
+
 volumes:
   postgres_data:
+  wordpress_files:
   silverstripe_assets:
   silverstripe5_assets:
   ghost_content:

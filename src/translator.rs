@@ -8,16 +8,15 @@ use lru::LruCache;
 use regex::{Captures, Regex};
 use serde::Serialize;
 use sqlparser::ast::{
-    AlterTable, AlterTableOperation, AssignmentTarget, ColumnDef, ColumnOption, CreateTable, DataType,
-    helpers::attached_token::AttachedToken, BinaryOperator, CaseWhen, CastKind, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
-    FunctionArguments, GroupByExpr, Ident, ObjectName, OnConflict, OnConflictAction, OnInsert,
+    AssignmentTarget, DataType,
+    helpers::attached_token::AttachedToken, CaseWhen, CastKind, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
+    FunctionArguments, GroupByExpr, Ident, ObjectName, 
     OrderByKind, Query, Select, SelectItem, SetExpr, ShowCharset, ShowCreateObject, ShowStatementFilter,
     ShowStatementFilterPosition, ShowStatementInParentType, ShowStatementOptions, Statement,
-    TableConstraint, TableFactor, TimezoneInfo, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut,
+    TableFactor, TimezoneInfo, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut,
 };
-use sqlparser::ast::table_constraints::{IndexConstraint, UniqueConstraint};
 
-use crate::{config::TranslatorConfig, error::MiddlewareError, parser::parse_mysql_sql};
+use crate::{config::TranslatorConfig, error::MiddlewareError, parser::parse_mysql_sql, ddl, semantics, syntax};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TranslationResult {
@@ -25,6 +24,185 @@ pub struct TranslationResult {
     pub canonical_mysql_sql: String,
     pub translated_sql: String,
     pub warnings: Vec<String>,
+    /// How MySQL would label each result column; empty when not a query.
+    pub labels: Vec<ResultLabel>,
+    /// The tables a query reads, each as its alias and its name.
+    pub relations: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum ResultLabel {
+    Named(String),
+    /// Labelled with the text the expression was written as.
+    Source,
+    /// `*`: any number of columns, named by the database.
+    Wildcard,
+}
+
+fn result_labels(statements: &[Statement]) -> Vec<ResultLabel> {
+    let [Statement::Query(query)] = statements else {
+        return Vec::new();
+    };
+    let mut body = query.body.as_ref();
+    loop {
+        match body {
+            SetExpr::Select(select) => {
+                return select
+                    .projection
+                    .iter()
+                    .map(|item| match item {
+                        SelectItem::ExprWithAlias { alias, .. } => ResultLabel::Named(alias.value.clone()),
+                        SelectItem::UnnamedExpr(Expr::Identifier(ident)) => ResultLabel::Named(ident.value.clone()),
+                        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                            ResultLabel::Named(parts.last().map(|p| p.value.clone()).unwrap_or_default())
+                        }
+                        SelectItem::UnnamedExpr(_) => ResultLabel::Source,
+                        _ => ResultLabel::Wildcard,
+                    })
+                    .collect()
+            }
+            SetExpr::SetOperation { left, .. } => body = left,
+            SetExpr::Query(query) => body = query.body.as_ref(),
+            _ => return Vec::new(),
+        }
+    }
+}
+
+/// PostgreSQL cuts names off after 63 bytes, which may leave two aliases equal. MySQL's
+/// tables and columns have 64 characters at most; aliases may be longer.
+fn shorten_aliases(sql: &str) -> String {
+    static LONG: OnceLock<Regex> = OnceLock::new();
+    let long = LONG.get_or_init(|| Regex::new(r#"'(?:[^']|'')*'|"((?:[^"]|"")*)"|\b([A-Za-z_]\w{64,})\b"#).expect("valid identifier regex"));
+    long.replace_all(sql, |caps: &Captures<'_>| match (caps.get(1), caps.get(2)) {
+        // Short ones are matched as well, or a match could start at a closing quote.
+        (Some(quoted), _) if quoted.as_str().len() > 64 => format!("\"{}\"", ddl::shorten(quoted.as_str())),
+        (_, Some(bare)) => ddl::shorten(&bare.as_str().to_ascii_lowercase()),
+        _ => caps[0].to_string(),
+    })
+    .into_owned()
+}
+
+fn relations(statements: &[Statement]) -> Vec<(String, String)> {
+    let [Statement::Query(query)] = statements else { return Vec::new() };
+    let SetExpr::Select(select) = query.body.as_ref() else { return Vec::new() };
+    let mut out = Vec::new();
+    for from in &select.from {
+        for factor in std::iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation)) {
+            if let TableFactor::Table { name, alias, .. } = factor {
+                let name = name.0.last().and_then(|part| part.as_ident()).map(|ident| ident.value.clone()).unwrap_or_default();
+                out.push((alias.as_ref().map_or(name.clone(), |alias| alias.name.value.clone()), name));
+            }
+        }
+    }
+    out
+}
+
+/// Gives the columns of `CREATE TABLE ... SELECT` and `CREATE VIEW` MySQL's names.
+///
+/// PostgreSQL would name `COUNT(*)` `count`, and reject two of them in one table.
+fn name_created_columns(statement: &mut Statement, sql: &str) {
+    let query = match statement {
+        Statement::CreateTable(create) => create.query.as_mut(),
+        Statement::CreateView(view) if view.columns.is_empty() => Some(&mut view.query),
+        _ => None,
+    };
+    let Some(mut body) = query.map(|q| q.body.as_mut()) else { return };
+    let select = loop {
+        match body {
+            SetExpr::Select(select) => break select,
+            SetExpr::SetOperation { left, .. } => body = left,
+            SetExpr::Query(query) => body = query.body.as_mut(),
+            _ => return,
+        }
+    };
+    let sources = crate::session::select_item_sources(sql);
+    if sources.len() != select.projection.len() {
+        return;
+    }
+    for (item, source) in select.projection.iter_mut().zip(sources) {
+        if let SelectItem::UnnamedExpr(expr) = item {
+            let label = match expr {
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => continue,
+                _ => crate::session::expression_label(source).replace(['`', '"'], ""),
+            };
+            // PostgreSQL's limit on names, on a character boundary.
+            let end = (0..=label.len().min(63)).rev().find(|&i| label.is_char_boundary(i)).unwrap_or(0);
+            let label = if label.trim().is_empty() { "?column?" } else { &label[..end] };
+            *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias: Ident::with_quote('`', label) };
+        } else if let SelectItem::ExprWithAlias { alias, .. } = item {
+            // AS 'name'
+            alias.quote_style = Some('`');
+        }
+    }
+}
+
+/// The number of rows `sql` would return without its LIMIT, as a MySQL query.
+pub fn count_without_limit(sql: &str) -> Option<String> {
+    match parse_mysql_sql(sql).ok()?.into_iter().next()? {
+        Statement::Query(mut query) => {
+            query.limit_clause = None;
+            query.order_by = None;
+            if let SetExpr::Select(select) = query.body.as_mut() {
+                select.select_modifiers = None;
+            }
+            Some(format!("SELECT COUNT(*) FROM ({query}) AS mw_found"))
+        }
+        _ => None,
+    }
+}
+
+/// `UPDATE ... ORDER BY ... [LIMIT n]`. The tail is parsed as a query's.
+fn translate_ordered_update(
+    original: &str,
+    update: &str,
+    tail: &str,
+    cfg: &TranslatorConfig,
+) -> Result<TranslationResult, MiddlewareError> {
+    let mut statements = parse_mysql_sql(update)?;
+    // Padding keeps the tail's placeholders numbered after the update's.
+    let mut tails = parse_mysql_sql(&format!("SELECT {}1 {tail}", "?, ".repeat(count_placeholders(update))))?;
+    let (Some(statement), Some(tail)) = (statements.first_mut(), tails.first_mut()) else {
+        return Err(MiddlewareError::Translation("no statements were parsed".to_string()));
+    };
+    semantics::apply(statement, cfg.ansi_quotes, cfg.rewrite_mysql_functions);
+    semantics::apply(tail, cfg.ansi_quotes, cfg.rewrite_mysql_functions);
+    let (Statement::Update(update), Statement::Query(tail)) = (statement, tail) else {
+        return Err(MiddlewareError::Translation("ORDER BY is only supported on a single UPDATE".to_string()));
+    };
+    if let Some(sqlparser::ast::LimitClause::LimitOffset { limit, .. }) = &tail.limit_clause {
+        update.limit = limit.clone();
+    }
+    let order_by = match tail.order_by.as_ref().map(|o| &o.kind) {
+        Some(OrderByKind::Expressions(exprs)) => exprs.clone(),
+        _ => Vec::new(),
+    };
+    let translated = match semantics::render_update(update, &order_by) {
+        Some(rendered) => rendered?,
+        None => update.to_string(),
+    };
+    Ok(TranslationResult {
+        original_sql: original.to_string(),
+        canonical_mysql_sql: original.trim().to_string(),
+        translated_sql: replace_backticks(&translated),
+        warnings: vec!["rewrote a multi-table or limited UPDATE to match rows by ctid".to_string()],
+        labels: Vec::new(),
+        relations: Vec::new(),
+    })
+}
+
+fn count_placeholders(sql: &str) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < sql.len() {
+        match crate::session::skip_opaque(sql, i) {
+            Some(end) => i = end,
+            None => {
+                count += usize::from(sql.as_bytes()[i] == b'?');
+                i += 1;
+            }
+        }
+    }
+    count
 }
 
 /// Number of distinct (config, SQL text) translations kept in the cache. MySQL-native
@@ -65,6 +243,28 @@ pub fn translate_sql(sql: &str, cfg: &TranslatorConfig) -> Result<TranslationRes
 }
 
 fn translate_sql_uncached(sql: &str, cfg: &TranslatorConfig) -> Result<TranslationResult, MiddlewareError> {
+    let (lifted, literals) = crate::literals::lift(sql, cfg.ansi_quotes)?;
+    let mut result = translate_lifted(&lifted, cfg).map_err(|err| match err {
+        MiddlewareError::Parse(message) => MiddlewareError::Parse(literals.restore_plain(&message)),
+        MiddlewareError::Translation(message) => MiddlewareError::Translation(literals.restore_plain(&message)),
+        other => other,
+    })?;
+    if !literals.is_empty() {
+        result.translated_sql = literals.restore(&result.translated_sql)?;
+        result.canonical_mysql_sql = literals.restore_plain(&result.canonical_mysql_sql);
+        result.warnings = result.warnings.iter().map(|warning| literals.restore_plain(warning)).collect();
+        for label in &mut result.labels {
+            if let ResultLabel::Named(name) = label {
+                *name = literals.restore_plain(name);
+            }
+        }
+    }
+    result.original_sql = sql.to_string();
+    Ok(result)
+}
+
+/// Translates a statement whose string values have been taken out.
+fn translate_lifted(sql: &str, cfg: &TranslatorConfig) -> Result<TranslationResult, MiddlewareError> {
     let original_sql = sql.to_string();
     let (sql, dropped_statement_timeout_hint) = strip_mariadb_max_statement_time_hint(sql);
     let (sql, rewrote_drop_temporary) = strip_drop_temporary_keyword(sql);
@@ -79,8 +279,32 @@ fn translate_sql_uncached(sql: &str, cfg: &TranslatorConfig) -> Result<Translati
     } else {
         normalize_mysql_double_quoted_string_literals(&sql)
     };
+    let syntax::Normalized { sql: mysql_sql, check_option } = syntax::normalize(&mysql_sql);
+    if let Some(check_option) = check_option {
+        let mut view = translate_lifted(&mysql_sql, cfg)?;
+        view.translated_sql = format!("{} {check_option}", view.translated_sql.trim_end().trim_end_matches(';'));
+        return Ok(TranslationResult { original_sql, ..view });
+    }
+    // Parts of ALTER TABLE and UPDATE the parser does not know are handled apart.
+    let (mysql_sql, alter_extra) = match ddl::split_alter_table(&mysql_sql) {
+        Some((Some(rest), extra)) => (rest, extra),
+        Some((None, extra)) => {
+            return Ok(TranslationResult {
+                canonical_mysql_sql: original_sql.trim().to_string(),
+                original_sql,
+                translated_sql: extra.join("; "),
+                warnings: vec!["ignored MySQL table options in ALTER TABLE".to_string()],
+                labels: Vec::new(),
+        relations: Vec::new(),
+            })
+        }
+        None => (mysql_sql, Vec::new()),
+    };
+    if let Some((update, tail)) = ddl::split_update_order(&mysql_sql) {
+        return translate_ordered_update(&original_sql, update, tail, cfg);
+    }
     let direct_translation = translate_unparsed_sql(&mysql_sql)?;
-    let statements = match direct_translation.as_ref() {
+    let mut statements = match direct_translation.as_ref() {
         Some(_) => Vec::new(),
         None => parse_mysql_sql(&mysql_sql)?,
     };
@@ -129,6 +353,8 @@ fn translate_sql_uncached(sql: &str, cfg: &TranslatorConfig) -> Result<Translati
                 canonical_mysql_sql,
                 translated_sql: translated,
                 warnings,
+                labels: Vec::new(),
+        relations: Vec::new(),
             });
         }
         return Err(MiddlewareError::Translation("no statements were parsed".to_string()));
@@ -140,8 +366,23 @@ fn translate_sql_uncached(sql: &str, cfg: &TranslatorConfig) -> Result<Translati
         .collect::<Vec<_>>()
         .join("; ");
 
+    let labels = result_labels(&statements);
+    let relations = relations(&statements);
+    if let [statement] = statements.as_mut_slice() {
+        name_created_columns(statement, &mysql_sql);
+    }
+    for statement in &mut statements {
+        semantics::apply(statement, cfg.ansi_quotes, cfg.rewrite_mysql_functions);
+    }
+
     let mut warnings = Vec::new();
     let mut translated = translate_statements(&statements, &mut warnings)?;
+    if !statements.is_empty() && statements.iter().all(ddl::is_ddl) {
+        // Rendered in PostgreSQL's dialect already. The passes below work on text and
+        // could alter the recorded declarations.
+        let translated_sql = std::iter::once(translated).chain(alter_extra).collect::<Vec<_>>().join("; ");
+        return Ok(TranslationResult { original_sql, canonical_mysql_sql, translated_sql, warnings, labels, relations });
+    }
     let requires_unsupported_rejection = statements.iter().all(statement_requires_unsupported_rejection);
 
     if cfg.normalize_mysql_backticks {
@@ -186,13 +427,15 @@ fn translate_sql_uncached(sql: &str, cfg: &TranslatorConfig) -> Result<Translati
         reject_unsupported(&translated)?;
     }
 
-    let translated = rewrite_mysql_information_schema_views(&translated, &mut warnings);
+    let translated = shorten_aliases(&rewrite_mysql_information_schema_views(&translated, &mut warnings));
 
     Ok(TranslationResult {
         original_sql,
         canonical_mysql_sql,
         translated_sql: translated,
         warnings,
+        labels,
+        relations,
     })
 }
 
@@ -841,12 +1084,12 @@ fn translate_unparsed_sql(
         return Ok(Some((sql.trim().to_string(), translated_sql, warnings)));
     }
 
-    if let Some((translated_sql, warnings)) = translate_insert_on_duplicate_key_direct(sql)? {
+    if let Some((translated_sql, warnings)) = translate_show_index_direct(sql)? {
         return Ok(Some((sql.trim().to_string(), translated_sql, warnings)));
     }
 
-    if let Some((translated_sql, warnings)) = translate_show_index_direct(sql)? {
-        return Ok(Some((sql.trim().to_string(), translated_sql, warnings)));
+    if let Some(translated_sql) = translate_table_maintenance(sql) {
+        return Ok(Some((sql.trim().to_string(), translated_sql, Vec::new())));
     }
 
     if let Some((translated_sql, warnings)) = translate_show_table_status_direct(sql)? {
@@ -854,6 +1097,43 @@ fn translate_unparsed_sql(
     }
 
     Ok(None)
+}
+
+/// `CHECK`, `REPAIR`, `OPTIMIZE`, `ANALYZE` and `CHECKSUM TABLE`.
+///
+/// Storage needs none of this from a client in PostgreSQL, but applications run them
+/// as maintenance and read the result: one status row per table. Only ANALYZE has a
+/// counterpart worth running.
+fn translate_table_maintenance(sql: &str) -> Option<String> {
+    static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        Regex::new(r"(?is)^\s*(CHECK|REPAIR|OPTIMIZE|ANALYZE|CHECKSUM)\s+(?:(?:NO_WRITE_TO_BINLOG|LOCAL)\s+)?TABLES?\s+(.+?)(?:\s+(?:FOR\s+UPGRADE|QUICK|FAST|MEDIUM|EXTENDED|CHANGED|USE_FRM|PERSISTENT\b.*))*\s*;?\s*$")
+            .expect("valid maintenance regex")
+    });
+    let caps = pattern.captures(sql)?;
+    let operation = caps[1].to_ascii_lowercase();
+    let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
+    let rows = caps[2]
+        .split(',')
+        .enumerate()
+        .map(|(i, table)| {
+            let parts: Vec<&str> = table.split('.').map(|part| part.trim().trim_matches(['`', '"'])).collect();
+            let quoted: Vec<String> = parts.iter().map(|part| format!("\"{}\"", part.replace('"', "\"\""))).collect();
+            format!("({i}, {}, {})", literal(&parts.join(".")), literal(&quoted.join(".")))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let label = "CASE WHEN n LIKE '%.%' THEN n ELSE current_schema() || '.' || n END";
+    if operation == "checksum" {
+        return Some(format!("SELECT {label} AS \"Table\", NULL::bigint AS \"Checksum\" FROM (VALUES {rows}) AS t(o, n, q) ORDER BY o"));
+    }
+    let status = if operation == "analyze" { "public.mw_analyze(q)" } else { "'OK'" };
+    Some(format!(
+        "SELECT {label} AS \"Table\", '{operation}' AS \"Op\", \
+         CASE WHEN to_regclass(q) IS NULL THEN 'Error' ELSE 'status' END AS \"Msg_type\", \
+         CASE WHEN to_regclass(q) IS NULL THEN 'Table ''' || {label} || ''' doesn''t exist' ELSE {status} END AS \"Msg_text\" \
+         FROM (VALUES {rows}) AS t(o, n, q) ORDER BY o"
+    ))
 }
 
 /// `SHOW TABLE STATUS [LIKE 'pattern']` -> an information_schema query shaped
@@ -870,7 +1150,7 @@ fn translate_show_table_status_direct(
     let pattern = Regex::new(
         // The LIKE pattern may be a literal or a `?` placeholder, because
         // clients such as Zend's mysqli adapter prepare this statement.
-        r#"(?is)^\s*SHOW\s+TABLE\s+STATUS(?:\s+(?:FROM|IN)\s+(?:`([^`]+)`|"([^"]+)"|([A-Za-z_][A-Za-z0-9_$]*)))?(?:\s+LIKE\s+(?:'([^']*)'|(\?)))?\s*;?\s*$"#,
+        r#"(?is)^\s*SHOW\s+TABLE\s+STATUS(?:\s+(?:FROM|IN)\s+(?:`([^`]+)`|"([^"]+)"|([A-Za-z_][A-Za-z0-9_$]*)))?(?:\s+LIKE\s+(?:'([^']*)'|(\?))|\s+WHERE\s+(.+?))?\s*;?\s*$"#,
     )
     .expect("valid SHOW TABLE STATUS regex");
     let Some(caps) = pattern.captures(sql) else {
@@ -899,10 +1179,10 @@ fn translate_show_table_status_direct(
                 NULL::timestamp AS \"Create_time\", \
                 NULL::timestamp AS \"Update_time\", \
                 NULL::timestamp AS \"Check_time\", \
-                'utf8mb4_unicode_ci' AS \"Collation\", \
+                mw_table_collation(c.oid) AS \"Collation\", \
                 NULL::text AS \"Checksum\", \
                 '' AS \"Create_options\", \
-                COALESCE(obj_description(c.oid, 'pg_class'), '') AS \"Comment\" \
+                mw_comment(obj_description(c.oid, 'pg_class')) AS \"Comment\" \
          FROM pg_class c \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE n.nspname = {schema_expr} AND c.relkind IN ('r', 'p', 'v')"
@@ -918,6 +1198,17 @@ fn translate_show_table_status_direct(
     }
 
     translated.push_str(" ORDER BY c.relname");
+    if let Some(filter) = caps.get(6) {
+        // The columns are named in any case, and quoted or not.
+        static NAMES: OnceLock<Regex> = OnceLock::new();
+        let names = NAMES.get_or_init(|| Regex::new(r#"'(?:[^']|'')*'|["`]?\b([A-Za-z]\w*)\b["`]?"#).expect("valid column regex"));
+        let columns = ["Name", "Engine", "Version", "Row_format", "Rows", "Data_length", "Index_length", "Auto_increment", "Collation", "Comment"];
+        let filter = names.replace_all(filter.as_str(), |caps: &Captures<'_>| {
+            let column = caps.get(1).and_then(|name| columns.iter().find(|column| column.eq_ignore_ascii_case(name.as_str())));
+            column.map_or_else(|| caps[0].to_string(), |column| format!("\"{column}\""))
+        });
+        translated = format!("SELECT * FROM ({translated}) AS status WHERE {filter}");
+    }
 
     Ok(Some((
         translated,
@@ -1062,8 +1353,27 @@ fn statement_requires_unsupported_rejection(stmt: &Statement) -> bool {
     )
 }
 
-fn replace_backticks(sql: &str) -> String {
-    sql.replace('`', "\"")
+/// Turns MySQL's identifier quotes into PostgreSQL's, strings excepted.
+pub(crate) fn replace_backticks(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while let Some(c) = sql[i..].chars().next() {
+        let end = match c {
+            '\'' | '"' => crate::literals::skip_opaque_postgres(sql, i).unwrap_or(sql.len()),
+            '`' => {
+                let end = sql[i + 1..].find('`').map_or(sql.len(), |at| i + at + 2);
+                out.push('"');
+                out.push_str(&sql[i + 1..(end - 1).max(i + 1)].replace('"', "\"\""));
+                out.push('"');
+                i = end;
+                continue;
+            }
+            _ => i + c.len_utf8(),
+        };
+        out.push_str(&sql[i..end]);
+        i = end;
+    }
+    out
 }
 
 /// Rewrite ANSI_QUOTES identifiers (`"name"`) into MySQL backtick form.
@@ -1271,7 +1581,15 @@ fn translate_statements(
 
 fn translate_statement(stmt: &Statement, warnings: &mut Vec<String>) -> Result<String, MiddlewareError> {
     match stmt {
-        Statement::CreateTable(create) => translate_create_table(create, warnings),
+        Statement::CreateTable(create) => ddl::create_table(create, warnings),
+        Statement::CreateIndex(create) => ddl::create_index_statement(create, warnings),
+        Statement::Drop { object_type: sqlparser::ast::ObjectType::Index, names, table: Some(table), .. } => {
+            let name = names.first().map(|n| object_name_tail(n)).unwrap_or_default();
+            Ok(ddl::drop_index(table, name.trim_matches('`')))
+        }
+        Statement::Drop { object_type: sqlparser::ast::ObjectType::View, names, if_exists, .. } => {
+            Ok(crate::repair::drop_call("VIEW", names.iter().map(quote_object_name), *if_exists))
+        }
         Statement::Insert(insert) => translate_insert(insert, warnings),
         Statement::ShowTables {
             terse,
@@ -1318,9 +1636,22 @@ fn translate_statement(stmt: &Statement, warnings: &mut Vec<String>) -> Result<S
         }
         Statement::ShowCreate { obj_type, obj_name } => translate_show_create(obj_type, obj_name, warnings),
         Statement::ExplainTable { table_name, .. } => translate_describe_table(table_name, warnings),
-        Statement::AlterTable(alter) => translate_alter_table(alter, warnings),
+        Statement::AlterTable(alter) => ddl::alter_table(alter, warnings),
         Statement::RenameTable(renames) => translate_rename_table(renames, warnings),
-        Statement::Update(_) => translate_update(stmt, warnings),
+        Statement::Update(update) => match semantics::render_update(update, &[]) {
+            Some(rendered) => {
+                warnings.push("rewrote a multi-table or limited UPDATE to match rows by ctid".to_string());
+                rendered
+            }
+            None => translate_update(stmt, warnings),
+        },
+        Statement::Delete(delete) => match semantics::render_delete(delete) {
+            Some(rendered) => {
+                warnings.push("rewrote a multi-table or limited DELETE to match rows by ctid".to_string());
+                rendered
+            }
+            None => Ok(stmt.to_string()),
+        },
         Statement::Query(query) => translate_query(query, warnings),
         _ => Ok(stmt.to_string()),
     }
@@ -1496,8 +1827,9 @@ impl VisitorMut for RelaxedGroupByFixer {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.changed |= group_instead_of_distinct(query) | first_row_of_each_group(query);
         let group_exprs = match query.body.as_ref() {
-            SetExpr::Select(select) => grouped_expressions(&select.group_by),
+            SetExpr::Select(select) => grouped_expressions(select),
             _ => Vec::new(),
         };
 
@@ -1733,42 +2065,83 @@ fn integerize_boolean_projections(select: &mut Select) -> bool {
 }
 
 fn yields_boolean_in_postgres(expr: &Expr) -> bool {
-    match expr {
-        Expr::BinaryOp { op, .. } => matches!(
-            op,
-            BinaryOperator::Eq
-                | BinaryOperator::NotEq
-                | BinaryOperator::Lt
-                | BinaryOperator::LtEq
-                | BinaryOperator::Gt
-                | BinaryOperator::GtEq
-                | BinaryOperator::And
-                | BinaryOperator::Or
-        ),
-        Expr::IsNull(_) | Expr::IsNotNull(_) => true,
-        Expr::UnaryOp { op: UnaryOperator::Not, .. } => true,
-        // MySQL yields 1/0 for all of these; PostgreSQL yields a boolean, which
-        // it then refuses to assign to an integer column.
-        Expr::Exists { .. }
-        | Expr::InList { .. }
-        | Expr::InSubquery { .. }
-        | Expr::Like { .. }
-        | Expr::ILike { .. }
-        | Expr::Between { .. }
-        | Expr::IsDistinctFrom(_, _)
-        | Expr::IsNotDistinctFrom(_, _)
-        | Expr::IsTrue(_)
-        | Expr::IsNotTrue(_)
-        | Expr::IsFalse(_)
-        | Expr::IsNotFalse(_) => true,
-        _ => false,
+    semantics::yields_boolean(expr, true)
+}
+
+/// `SELECT DISTINCT a FROM t ORDER BY b`: PostgreSQL wants `b` selected as well, MySQL
+/// sorts by the `b` of some row. Grouping by `a` allows that.
+fn group_instead_of_distinct(query: &mut Query) -> bool {
+    let Some(OrderByKind::Expressions(order)) = query.order_by.as_mut().map(|o| &mut o.kind) else { return false };
+    let SetExpr::Select(select) = query.body.as_mut() else { return false };
+    let ungrouped = matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty());
+    if !matches!(select.distinct, Some(sqlparser::ast::Distinct::Distinct)) || !ungrouped || select.having.is_some() {
+        return false;
     }
+    let mut selected = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } if !semantics::contains_aggregate(expr) => selected.push(expr.clone()),
+            _ => return false,
+        }
+    }
+    let names = select_output_names(select);
+    let is_selected = |expr: &Expr| selected.contains(expr) || matches!(expr, Expr::Value(_)) || references_output_name(expr, &names);
+    if order.iter().all(|o| is_selected(&o.expr)) || selected.iter().any(|e| matches!(e, Expr::Subquery(_))) {
+        return false;
+    }
+    for item in order.iter_mut().filter(|o| !is_selected(&o.expr)) {
+        item.expr = wrap_in_min(item.expr.clone());
+    }
+    selected.retain(|e| !matches!(e, Expr::Value(_)));
+    if selected.is_empty() {
+        return false;
+    }
+    select.distinct = None;
+    select.group_by = GroupByExpr::Expressions(selected, Vec::new());
+    true
+}
+
+/// `SELECT * FROM t GROUP BY a`: some row of each group, which is `DISTINCT ON`.
+fn first_row_of_each_group(query: &mut Query) -> bool {
+    let SetExpr::Select(select) = query.body.as_mut() else { return false };
+    let wildcard = select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_)));
+    let aggregated = select.projection.iter().any(|i| matches!(i, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if semantics::contains_aggregate(e)));
+    let grouped = grouped_expressions(select);
+    let plain = matches!(&select.group_by, GroupByExpr::Expressions(exprs, modifiers) if modifiers.is_empty() && *exprs == grouped);
+    if !wildcard || aggregated || grouped.is_empty() || !plain || select.having.is_some() || select.distinct.is_some() {
+        return false;
+    }
+    select.distinct = Some(sqlparser::ast::Distinct::On(grouped));
+    select.group_by = GroupByExpr::Expressions(Vec::new(), Vec::new());
+    if let Some(order_by) = &mut query.order_by {
+        // DISTINCT ON has an order of its own; the requested one goes around it.
+        if let OrderByKind::Expressions(exprs) = &mut order_by.kind {
+            for item in exprs {
+                if let Expr::CompoundIdentifier(parts) = &item.expr {
+                    if let Some(column) = parts.last() {
+                        item.expr = Expr::Identifier(column.clone());
+                    }
+                }
+            }
+        }
+        let inner = query.body.to_string().replace('`', "\"");
+        match crate::parser::parse_postgres_sql(&format!("SELECT * FROM ({inner}) AS mw_grouped")).ok().and_then(|mut s| s.pop()) {
+            Some(Statement::Query(outer)) => query.body = outer.body,
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn relax_mysql_group_by_projection(select: &mut Select) -> bool {
-    let group_exprs = grouped_expressions(&select.group_by);
+    let group_exprs = grouped_expressions(select);
     if group_exprs.is_empty() {
-        return false;
+        // `SELECT name, COUNT(*) FROM t` is one group, too.
+        let ungrouped = matches!(&select.group_by, GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty());
+        let aggregated = select.projection.iter().any(|item| matches!(item, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if semantics::contains_aggregate(e)));
+        if !ungrouped || !aggregated || select.from.is_empty() {
+            return false;
+        }
     }
 
     let mut changed = false;
@@ -1808,7 +2181,83 @@ fn relax_mysql_group_by_projection(select: &mut Select) -> bool {
             _ => continue,
         }
     }
+    // An aggregate next to an ungrouped column: only the column can be wrapped.
+    for item in &mut select.projection {
+        if matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias_is_grouped(alias, &group_exprs)) {
+            continue;
+        }
+        if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
+            changed |= wrap_ungrouped_columns(expr, &group_exprs);
+        }
+    }
+    if let Some(having) = &mut select.having {
+        changed |= wrap_ungrouped_columns(having, &group_exprs);
+    }
     changed
+}
+
+/// Wraps each ungrouped column outside an aggregate in MIN().
+fn wrap_ungrouped_columns(expr: &mut Expr, group_exprs: &[Expr]) -> bool {
+    struct Wrap<'a> {
+        group_exprs: &'a [Expr],
+        /// Inside an aggregate or a grouped expression.
+        settled: Vec<Expr>,
+        changed: bool,
+    }
+    impl VisitorMut for Wrap<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let aggregate = matches!(expr, Expr::Function(f) if is_aggregate_function(&f.name));
+            if aggregate || self.group_exprs.contains(expr) {
+                self.settled.push(expr.clone());
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.settled.last() == Some(expr) {
+                self.settled.pop();
+            } else if self.settled.is_empty() && is_plain_column(expr) {
+                let grouped = self.group_exprs.iter().any(|g| same_column(g, expr));
+                if !grouped {
+                    *expr = wrap_in_min(expr.clone());
+                    self.changed = true;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut inspector = GroupByInspector { group_exprs, has_aggregate_window_or_subquery: false, has_ungrouped_column: false };
+    let _: ControlFlow<()> = Visit::visit(expr, &mut inspector);
+    struct Opaque;
+    impl Visitor for Opaque {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Function(f) if f.over.is_some() => ControlFlow::Break(()),
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    if !inspector.has_ungrouped_column || Visit::visit(expr, &mut Opaque).is_break() {
+        return false;
+    }
+    let mut wrap = Wrap { group_exprs, settled: Vec::new(), changed: false };
+    let _: ControlFlow<()> = VisitMut::visit(expr, &mut wrap);
+    wrap.changed
+}
+
+/// Whether two references can be the same column, one of them perhaps unqualified.
+fn same_column(a: &Expr, b: &Expr) -> bool {
+    fn parts(expr: &Expr) -> &[Ident] {
+        match expr {
+            Expr::Identifier(ident) => std::slice::from_ref(ident),
+            Expr::CompoundIdentifier(parts) => parts,
+            _ => &[],
+        }
+    }
+    let (a, b) = (parts(a), parts(b));
+    !a.is_empty() && !b.is_empty() && a.iter().rev().zip(b.iter().rev()).all(|(x, y)| x.value.eq_ignore_ascii_case(&y.value))
 }
 
 /// Whether an expression references a column that is neither grouped nor already
@@ -1872,7 +2321,8 @@ fn is_aggregate_function(name: &ObjectName) -> bool {
 /// The columns a `GROUP BY` actually groups on, flattening `ROLLUP(...)`,
 /// `CUBE(...)` and `GROUPING SETS(...)` so their arguments count as grouped —
 /// otherwise every one of them looks ungrouped and gets wrapped in MIN().
-fn grouped_expressions(group_by: &GroupByExpr) -> Vec<Expr> {
+fn grouped_expressions(select: &Select) -> Vec<Expr> {
+    let group_by = &select.group_by;
     let GroupByExpr::Expressions(exprs, _) = group_by else {
         return Vec::new();
     };
@@ -1886,6 +2336,14 @@ fn grouped_expressions(group_by: &GroupByExpr) -> Vec<Expr> {
                             flattened.push(inner.clone());
                         }
                     }
+                }
+            }
+            // GROUP BY 2
+            Expr::Value(value) => {
+                let position = value.value.to_string().parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                match position.and_then(|n| select.projection.get(n)) {
+                    Some(SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }) => flattened.push(item.clone()),
+                    _ => flattened.push(expr.clone()),
                 }
             }
             other => flattened.push(other.clone()),
@@ -1980,23 +2438,13 @@ fn translate_insert(
     warnings: &mut Vec<String>,
 ) -> Result<String, MiddlewareError> {
     let mut insert = insert.clone();
-
-    if insert.ignore {
-        if insert.on.is_some() {
-            return Err(MiddlewareError::Translation(
-                "MySQL INSERT IGNORE with an additional conflict clause is not supported".to_string(),
-            ));
-        }
-        insert.ignore = false;
-        insert.on = Some(OnInsert::OnConflict(OnConflict {
-            conflict_target: None,
-            action: OnConflictAction::DoNothing,
-        }));
+    if insert.replace_into || insert.on.is_some() || insert.ignore {
         warnings.push(
-            "rewrote MySQL INSERT IGNORE to PostgreSQL INSERT ... ON CONFLICT DO NOTHING"
+            "rewrote MySQL REPLACE/IGNORE/ON DUPLICATE KEY UPDATE to PostgreSQL ON CONFLICT"
                 .to_string(),
         );
     }
+    let suffix = semantics::prepare_insert(&mut insert)?;
 
     // An INSERT ... SELECT needs the same treatment as a standalone SELECT: its
     // source is ordinary MySQL, so relaxed GROUP BY and MySQL's 1/0 booleans can
@@ -2013,7 +2461,7 @@ fn translate_insert(
         }
     }
 
-    Ok(insert.to_string())
+    Ok(format!("{}{suffix}", insert.to_string().trim_end()))
 }
 
 fn translate_describe_table(
@@ -2023,114 +2471,20 @@ fn translate_describe_table(
     translate_describe_like_query(table_name, None, false, warnings)
 }
 
+const SHOW_COLUMNS_FIELDS: &[&str] = &["Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"];
+
 fn translate_describe_like_query(
     table_name: &ObjectName,
     filter: Option<&ShowStatementFilter>,
     full: bool,
     warnings: &mut Vec<String>,
 ) -> Result<String, MiddlewareError> {
-    let (schema_name, relation_name) = split_object_name(table_name)?;
-    let schema_expr = schema_name
-        .as_deref()
-        .map(sql_string_literal)
-        .unwrap_or_else(|| "current_schema()".to_string());
-    let relation_expr = sql_string_literal(&relation_name);
-
-    // Introspecting clients compare the reported column type against the MySQL
-    // type they asked for, so reporting PostgreSQL's own spelling ("integer",
-    // "character varying") makes them rewrite every column on every run. Map
-    // back to MySQL's names instead.
-    let format_type = "pg_catalog.format_type(a.atttypid, a.atttypmod)";
-    let mysql_type_expr = format!(
-        "CASE \
-            WHEN {format_type} = 'integer' THEN 'int(11)' \
-            WHEN {format_type} = 'smallint' THEN 'smallint(6)' \
-            WHEN {format_type} = 'bigint' THEN 'bigint(20)' \
-            WHEN {format_type} = 'boolean' THEN 'tinyint(1)' \
-            WHEN {format_type} = 'text' THEN 'mediumtext' \
-            WHEN {format_type} = 'double precision' THEN 'double' \
-            WHEN {format_type} = 'real' THEN 'float' \
-            WHEN {format_type} = 'bytea' THEN 'blob' \
-            WHEN {format_type} IN ('json', 'jsonb') THEN 'json' \
-            WHEN {format_type} LIKE 'character varying%' THEN replace({format_type}, 'character varying', 'varchar') \
-            WHEN {format_type} LIKE 'character%' THEN replace({format_type}, 'character', 'char') \
-            WHEN {format_type} LIKE 'numeric%' THEN replace({format_type}, 'numeric', 'decimal') \
-            WHEN {format_type} LIKE 'timestamp%' THEN 'datetime' \
-            WHEN {format_type} LIKE 'time%' THEN 'time' \
-            ELSE {format_type} \
-        END"
-    );
-
-    // PostgreSQL reports defaults as typed literals (`'0'::smallint`); MySQL
-    // reports the bare value, and a sequence default is reported as no default.
-    let mysql_default_expr = "CASE \
-            WHEN c.column_default IS NULL THEN NULL \
-            WHEN c.column_default LIKE 'nextval(%' THEN NULL \
-            ELSE regexp_replace( \
-                     regexp_replace(c.column_default, '::[A-Za-z0-9_ ]+(\\[\\])?$', ''), \
-                     '^''(.*)''$', '\\1') \
-        END";
-
-    let mut sql = format!(
-        "SELECT c.column_name AS \"Field\", \
-                {mysql_type_expr} AS \"Type\", \
-                CASE WHEN c.is_nullable = 'YES' THEN 'YES' ELSE 'NO' END AS \"Null\", \
-                CASE \
-                    WHEN EXISTS ( \
-                        SELECT 1 \
-                        FROM pg_constraint pc \
-                        JOIN pg_attribute pa ON pa.attrelid = pc.conrelid AND pa.attnum = ANY(pc.conkey) \
-                        WHERE pc.conrelid = cls.oid AND pa.attname = c.column_name AND pc.contype = 'p' \
-                    ) THEN 'PRI' \
-                    WHEN EXISTS ( \
-                        SELECT 1 \
-                        FROM pg_constraint pc \
-                        JOIN pg_attribute pa ON pa.attrelid = pc.conrelid AND pa.attnum = ANY(pc.conkey) \
-                        WHERE pc.conrelid = cls.oid AND pa.attname = c.column_name AND pc.contype = 'u' AND cardinality(pc.conkey) = 1 \
-                    ) THEN 'UNI' \
-                    WHEN EXISTS ( \
-                        SELECT 1 \
-                        FROM pg_index pi \
-                        JOIN pg_attribute pa ON pa.attrelid = pi.indrelid AND pa.attnum = ANY(pi.indkey) \
-                        WHERE pi.indrelid = cls.oid AND pa.attname = c.column_name \
-                    ) OR EXISTS ( \
-                        SELECT 1 \
-                        FROM pg_constraint pc \
-                        JOIN pg_attribute pa ON pa.attrelid = pc.conrelid AND pa.attnum = ANY(pc.conkey) \
-                        WHERE pc.conrelid = cls.oid AND pa.attname = c.column_name AND pc.contype = 'f' \
-                    ) THEN 'MUL' \
-                    ELSE '' \
-                END AS \"Key\", \
-                {mysql_default_expr} AS \"Default\", \
-                CASE \
-                    WHEN c.is_identity = 'YES' THEN 'auto_increment' \
-                    WHEN pg_get_expr(ad.adbin, ad.adrelid) LIKE 'nextval(%' THEN 'auto_increment' \
-                    ELSE '' \
-                END AS \"Extra\" \
-         FROM information_schema.columns c \
-         JOIN pg_namespace ns ON ns.nspname = c.table_schema \
-         JOIN pg_class cls ON cls.relname = c.table_name AND cls.relnamespace = ns.oid \
-         JOIN pg_attribute a ON a.attrelid = cls.oid AND a.attname = c.column_name \
-         LEFT JOIN pg_attrdef ad ON ad.adrelid = cls.oid AND ad.adnum = a.attnum \
-         WHERE c.table_schema = {schema_expr} AND c.table_name = {relation_expr}"
-    );
-
-    if let Some(filter_sql) = translate_named_filter(filter, "c.column_name")? {
-        sql.push_str(" AND ");
-        sql.push_str(&filter_sql);
-    }
-
-    if full {
-        sql = sql.replacen(
-            " AS \"Extra\" ",
-            " AS \"Extra\", NULL::text AS \"Privileges\", NULL::text AS \"Comment\" ",
-            1,
-        );
-    }
-
-    sql.push_str(" ORDER BY c.ordinal_position");
+    let filter = match filter {
+        Some(ShowStatementFilter::Where(predicate)) => Some(ddl::quote_show_columns(&predicate.to_string(), SHOW_COLUMNS_FIELDS)),
+        other => translate_named_filter(other, "\"Field\"")?,
+    };
     warnings.push("rewrote MySQL DESC/DESCRIBE/SHOW COLUMNS to PostgreSQL catalog query".to_string());
-    Ok(sql)
+    ddl::show_columns(table_name, full, filter.as_deref())
 }
 
 fn translate_show_tables(
@@ -2255,13 +2609,13 @@ fn translate_show_databases(
         ));
     }
 
-    let mut sql = "SELECT datname AS \"Database\" FROM pg_database WHERE datistemplate = false ORDER BY datname".to_string();
-    if let Some(filter_sql) = translate_named_filter(extract_show_filter(show_options), "datname")? {
+    let mut sql = "SELECT schema_name AS \"Database\" FROM mysql2pg.schemata ORDER BY schema_name".to_string();
+    if let Some(filter_sql) = translate_named_filter(extract_show_filter(show_options), "schema_name")? {
         sql = format!(
-            "SELECT datname AS \"Database\" FROM pg_database WHERE datistemplate = false AND {filter_sql} ORDER BY datname"
+            "SELECT schema_name AS \"Database\" FROM mysql2pg.schemata WHERE {filter_sql} ORDER BY schema_name"
         );
     }
-    warnings.push("rewrote MySQL SHOW DATABASES to pg_database query".to_string());
+    warnings.push("rewrote MySQL SHOW DATABASES to a schema list".to_string());
     Ok(sql)
 }
 
@@ -2483,7 +2837,10 @@ fn translate_show_create(
     warnings: &mut Vec<String>,
 ) -> Result<String, MiddlewareError> {
     match obj_type {
-        ShowCreateObject::Table => translate_show_create_table(obj_name, warnings),
+        ShowCreateObject::Table => {
+            warnings.push("rewrote MySQL SHOW CREATE TABLE to PostgreSQL catalog query".to_string());
+            ddl::show_create_table(obj_name)
+        }
         ShowCreateObject::View => translate_show_create_view(obj_name, warnings),
         _ => Err(MiddlewareError::Translation(format!(
             "SHOW CREATE {} is not supported yet",
@@ -2492,54 +2849,12 @@ fn translate_show_create(
     }
 }
 
-fn translate_show_create_table(
-    obj_name: &ObjectName,
-    warnings: &mut Vec<String>,
-) -> Result<String, MiddlewareError> {
-    let (schema_name, relation_name) = split_object_name(obj_name)?;
-    let schema_expr = sql_string_literal(schema_name.as_deref().unwrap_or("public"));
-    let relation_expr = sql_string_literal(&relation_name);
-    let relation_label = sql_string_literal(&relation_name);
-
-    warnings.push("rewrote MySQL SHOW CREATE TABLE to PostgreSQL catalog query".to_string());
-
-    Ok(format!(
-        "WITH target AS ( \
-             SELECT c.oid, n.nspname AS schema_name, c.relname AS table_name \
-             FROM pg_class c \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = {schema_expr} AND c.relname = {relation_expr} AND c.relkind IN ('r','p') \
-         ), pieces AS ( \
-             SELECT a.attnum AS ord, \
-                    format('  %I %s%s%s%s', \
-                        a.attname, \
-                        pg_catalog.format_type(a.atttypid, a.atttypmod), \
-                        CASE a.attidentity WHEN 'a' THEN ' GENERATED ALWAYS AS IDENTITY' WHEN 'd' THEN ' GENERATED BY DEFAULT AS IDENTITY' ELSE '' END, \
-                        CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END, \
-                        CASE WHEN ad.adbin IS NOT NULL AND a.attidentity = '' THEN ' DEFAULT ' || pg_get_expr(ad.adbin, ad.adrelid) ELSE '' END \
-                    ) AS line \
-             FROM target t \
-             JOIN pg_attribute a ON a.attrelid = t.oid \
-             LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
-             WHERE a.attnum > 0 AND NOT a.attisdropped \
-             UNION ALL \
-             SELECT 100000 + row_number() OVER (ORDER BY con.oid), \
-                    CASE WHEN con.contype = 'p' THEN '  ' || pg_get_constraintdef(con.oid) ELSE format('  CONSTRAINT %I %s', con.conname, pg_get_constraintdef(con.oid)) END \
-             FROM target t \
-             JOIN pg_constraint con ON con.conrelid = t.oid \
-         ) \
-         SELECT {relation_label} AS \"Table\", \
-                format('CREATE TABLE %I (\\n%s\\n)', (SELECT table_name FROM target), string_agg(line, E',\\n' ORDER BY ord)) AS \"Create Table\" \
-         FROM pieces"
-    ))
-}
-
 fn translate_show_create_view(
     obj_name: &ObjectName,
     warnings: &mut Vec<String>,
 ) -> Result<String, MiddlewareError> {
     let (schema_name, relation_name) = split_object_name(obj_name)?;
-    let schema_expr = sql_string_literal(schema_name.as_deref().unwrap_or("public"));
+    let schema_expr = schema_name.as_deref().map(sql_string_literal).unwrap_or_else(|| "current_schema()".to_string());
     let relation_expr = sql_string_literal(&relation_name);
     let relation_label = sql_string_literal(&relation_name);
 
@@ -2551,7 +2866,7 @@ fn translate_show_create_view(
     ))
 }
 
-fn split_object_name(table_name: &ObjectName) -> Result<(Option<String>, String), MiddlewareError> {
+pub(crate) fn split_object_name(table_name: &ObjectName) -> Result<(Option<String>, String), MiddlewareError> {
     let parts = table_name
         .0
         .iter()
@@ -2569,6 +2884,10 @@ fn split_object_name(table_name: &ObjectName) -> Result<(Option<String>, String)
             "unsupported object name `{table_name}`"
         ))),
     }
+}
+
+pub(crate) fn postgres_string_literal(value: &str) -> String {
+    sql_string_literal(value)
 }
 
 fn sql_string_literal(value: &str) -> String {
@@ -2598,7 +2917,18 @@ fn apply_wrapped_show_filter(
             "\"{like_field}\" LIKE '{}'",
             pattern.replace('\'', "''")
         ),
-        ShowStatementFilter::Where(expr) => expr.to_string(),
+        ShowStatementFilter::Where(expr) => {
+            // MySQL does not mind the case of a column.
+            static NAMES: OnceLock<Regex> = OnceLock::new();
+            let names = NAMES.get_or_init(|| Regex::new(r#"(?i)'(?:[^']|'')*'|["`]?\b(variable_name|value)\b["`]?"#).expect("valid SHOW column regex"));
+            names
+                .replace_all(&expr.to_string(), |caps: &Captures<'_>| match caps.get(1) {
+                    Some(name) if name.as_str().eq_ignore_ascii_case("value") => "\"Value\"".to_string(),
+                    Some(_) => "\"Variable_name\"".to_string(),
+                    None => caps[0].to_string(),
+                })
+                .into_owned()
+        }
     };
 
     Ok(format!("SELECT * FROM ({base_query}) AS show_meta WHERE {predicate}"))
@@ -2626,162 +2956,29 @@ fn translate_named_filter(
 }
 
 fn translate_show_index_direct(sql: &str) -> Result<Option<(String, Vec<String>)>, MiddlewareError> {
-    let pattern = Regex::new(
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
         // MySQL accepts FROM or IN here, and the table may be quoted with
         // backticks or - under ANSI_QUOTES - double quotes.
-        r#"(?is)^\s*SHOW\s+(?:INDEX|INDEXES|KEYS)\s+(?:FROM|IN)\s+(?:`([^`]+)`|"([^"]+)"|([A-Za-z_][A-Za-z0-9_$]*))(?:\s+WHERE\s+Key_name\s*=\s*(\?|'.*?'|".*?"))?\s*;?\s*$"#,
-    )
-    .expect("valid show index regex");
+        Regex::new(
+            r#"(?is)^\s*SHOW\s+(?:EXTENDED\s+)?(?:INDEX|INDEXES|KEYS)\s+(?:FROM|IN)\s+((?:`[^`]+`|"[^"]+"|[\w$]+)(?:\s*\.\s*(?:`[^`]+`|"[^"]+"|[\w$]+))?)(?:\s+(?:FROM|IN)\s+(`[^`]+`|"[^"]+"|[\w$]+))?(?:\s+WHERE\s+(.+?))?\s*;?\s*$"#,
+        )
+        .expect("valid show index regex")
+    });
     let Some(caps) = pattern.captures(sql) else {
         return Ok(None);
     };
-
-    let table_name = caps
-        .get(1)
-        .or_else(|| caps.get(2))
-        .or_else(|| caps.get(3))
-        .map(|m| m.as_str())
-        .ok_or_else(|| MiddlewareError::Translation("failed to extract SHOW INDEX table name".to_string()))?;
-    let key_name_filter = caps.get(4).map(|m| m.as_str().trim());
-    let filter_expr = match key_name_filter {
-        Some("?") => "\"Key_name\" = $1".to_string(),
-        Some(value) if (value.starts_with('\'') && value.ends_with('\'')) || (value.starts_with('"') && value.ends_with('"')) => {
-            format!("\"Key_name\" = {}", sql_string_literal(&value[1..value.len() - 1]))
-        }
-        Some(value) => {
-            return Err(MiddlewareError::Translation(format!(
-                "unsupported SHOW INDEX filter value `{value}`"
-            )))
-        }
-        None => "TRUE".to_string(),
-    };
-
-    let translated = format!(
-        "SELECT * FROM ( \
-            SELECT \
-                cls.relname AS \"Table\", \
-                CASE WHEN idx.indisunique THEN 0 ELSE 1 END AS \"Non_unique\", \
-                CASE WHEN idx.indisprimary THEN 'PRIMARY' ELSE ci.relname END AS \"Key_name\", \
-                key_columns.ordinality AS \"Seq_in_index\", \
-                att.attname AS \"Column_name\", \
-                'A' AS \"Collation\", \
-                NULL::BIGINT AS \"Cardinality\", \
-                NULL::BIGINT AS \"Sub_part\", \
-                NULL::TEXT AS \"Packed\", \
-                CASE WHEN att.attnotnull THEN '' ELSE 'YES' END AS \"Null\", \
-                'BTREE' AS \"Index_type\", \
-                '' AS \"Comment\", \
-                '' AS \"Index_comment\", \
-                'YES' AS \"Visible\", \
-                NULL::TEXT AS \"Expression\" \
-            FROM pg_class cls \
-            JOIN pg_namespace ns ON ns.oid = cls.relnamespace \
-            JOIN pg_index idx ON idx.indrelid = cls.oid \
-            JOIN pg_class ci ON ci.oid = idx.indexrelid \
-            JOIN LATERAL unnest(idx.indkey) WITH ORDINALITY AS key_columns(attnum, ordinality) ON TRUE \
-            JOIN pg_attribute att ON att.attrelid = cls.oid AND att.attnum = key_columns.attnum \
-            WHERE ns.nspname = current_schema() AND cls.relname = {} \
-        ) AS show_index_rows WHERE {filter_expr} ORDER BY \"Key_name\", \"Seq_in_index\"",
-        sql_string_literal(table_name),
-    );
-
+    let ident = |part: &str| Ident::new(part.trim().trim_matches(['`', '"']));
+    let mut parts = caps[1].split('.').map(ident).collect::<Vec<_>>();
+    if let Some(schema) = caps.get(2) {
+        parts.insert(0, ident(schema.as_str()));
+    }
+    let filter = caps.get(3).map(|filter| {
+        ddl::quote_show_columns(filter.as_str(), &["Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Index_type"]).replace('?', "$1")
+    });
     Ok(Some((
-        translated,
+        ddl::show_index(&ObjectName::from(parts), filter.as_deref())?,
         vec!["translated SHOW INDEX to PostgreSQL catalog query".to_string()],
-    )))
-}
-
-fn translate_insert_on_duplicate_key_direct(
-    sql: &str,
-) -> Result<Option<(String, Vec<String>)>, MiddlewareError> {
-    // `IGNORE` is optional: Matomo emits `INSERT IGNORE ... ON DUPLICATE KEY UPDATE`
-    // when writing archive rows. In MySQL the ON DUPLICATE clause is what handles the
-    // duplicate key, and IGNORE only downgrades *other* errors to warnings, so the
-    // ON CONFLICT ... DO UPDATE below already expresses the intent.
-    let pattern = Regex::new(
-        r#"(?is)^\s*INSERT\s+(?:IGNORE\s+)?INTO\s+(?:`([A-Za-z_][A-Za-z0-9_]*)`|([A-Za-z_][A-Za-z0-9_]*))\s*\((.+?)\)\s*VALUES\s*\((.+?)\)\s*ON\s+DUPLICATE\s+KEY\s+UPDATE\s+(.+?)\s*;?\s*$"#,
-    )
-    .expect("valid on duplicate key regex");
-    let Some(caps) = pattern.captures(sql) else {
-        return Ok(None);
-    };
-
-    let table_name = caps
-        .get(1)
-        .or_else(|| caps.get(2))
-        .map(|m| m.as_str())
-        .ok_or_else(|| MiddlewareError::Translation("failed to extract INSERT table name".to_string()))?;
-    let raw_columns = caps
-        .get(3)
-        .map(|m| m.as_str())
-        .ok_or_else(|| MiddlewareError::Translation("failed to extract INSERT columns".to_string()))?;
-    let raw_values = caps
-        .get(4)
-        .map(|m| m.as_str())
-        .ok_or_else(|| MiddlewareError::Translation("failed to extract INSERT values".to_string()))?;
-    let raw_updates = caps
-        .get(5)
-        .map(|m| m.as_str())
-        .ok_or_else(|| MiddlewareError::Translation("failed to extract INSERT updates".to_string()))?;
-
-    let columns = split_sql_csv(raw_columns)?
-        .into_iter()
-        .map(|column| normalize_identifier_token(&column))
-        .collect::<Result<Vec<_>, _>>()?;
-    let values = split_sql_csv(raw_values)?
-        .into_iter()
-        .map(|value| normalize_mysql_string_literals(&value))
-        .collect::<Vec<_>>();
-    if columns.is_empty() || columns.len() != values.len() {
-        return Err(MiddlewareError::Translation(
-            "INSERT ... ON DUPLICATE KEY UPDATE requires matching column and value counts"
-                .to_string(),
-        ));
-    }
-
-    let update_assignments = split_sql_csv(raw_updates)?
-        .into_iter()
-        .map(|assignment| parse_update_assignment(&assignment))
-        .collect::<Result<Vec<_>, _>>()?;
-    if update_assignments.is_empty() {
-        return Err(MiddlewareError::Translation(
-            "INSERT ... ON DUPLICATE KEY UPDATE requires at least one assignment".to_string(),
-        ));
-    }
-
-    let conflict_target = infer_on_conflict_target(&columns, &update_assignments)?;
-    let rendered_columns = columns
-        .iter()
-        .map(|column| quote_ident(column))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let rendered_values = values.join(", ");
-    let rendered_updates = update_assignments
-        .iter()
-        .map(|(column, value)| format!("{} = {}", quote_ident(column), value))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let rendered_conflict_target = conflict_target
-        .iter()
-        .map(|column| quote_ident(column))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let translated = format!(
-        "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {}",
-        quote_ident(table_name),
-        rendered_columns,
-        rendered_values,
-        rendered_conflict_target,
-        rendered_updates
-    );
-
-    Ok(Some((
-        translated,
-        vec![format!(
-            "rewrote MySQL ON DUPLICATE KEY UPDATE using inferred PostgreSQL conflict target ({})",
-            conflict_target.join(", ")
-        )],
     )))
 }
 
@@ -2856,490 +3053,6 @@ fn split_sql_csv(input: &str) -> Result<Vec<String>, MiddlewareError> {
     Ok(parts)
 }
 
-fn normalize_identifier_token(token: &str) -> Result<String, MiddlewareError> {
-    let trimmed = token.trim();
-    if let Some(identifier) = trimmed.strip_prefix('`').and_then(|value| value.strip_suffix('`')) {
-        return Ok(identifier.to_string());
-    }
-    if let Some(identifier) = trimmed.strip_prefix('"').and_then(|value| value.strip_suffix('"')) {
-        return Ok(identifier.to_string());
-    }
-    if Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$")
-        .expect("valid identifier regex")
-        .is_match(trimmed)
-    {
-        return Ok(trimmed.to_string());
-    }
-
-    Err(MiddlewareError::Translation(format!(
-        "unsupported identifier token `{trimmed}` in direct SQL translation"
-    )))
-}
-
-fn parse_update_assignment(assignment: &str) -> Result<(String, String), MiddlewareError> {
-    let mut parts = assignment.splitn(2, '=');
-    let left = parts
-        .next()
-        .ok_or_else(|| MiddlewareError::Translation("missing update assignment column".to_string()))?;
-    let right = parts
-        .next()
-        .ok_or_else(|| MiddlewareError::Translation("missing update assignment value".to_string()))?;
-    Ok((
-        normalize_identifier_token(left)?,
-        normalize_mysql_string_literals(right.trim()),
-    ))
-}
-
-fn normalize_mysql_string_literals(sql: &str) -> String {
-    let mut normalized = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch != '\'' && ch != '"' {
-            normalized.push(ch);
-            continue;
-        }
-
-        let quote = ch;
-        let mut value = String::new();
-
-        while let Some(inner) = chars.next() {
-            if inner == '\\' {
-                match chars.next() {
-                    Some('0') => value.push('\0'),
-                    Some('b') => value.push('\u{0008}'),
-                    Some('n') => value.push('\n'),
-                    Some('r') => value.push('\r'),
-                    Some('t') => value.push('\t'),
-                    Some('Z') => value.push('\u{001a}'),
-                    Some(next @ ('\'' | '"' | '\\')) => value.push(next),
-                    Some(next) => {
-                        value.push('\\');
-                        value.push(next);
-                    }
-                    None => value.push('\\'),
-                }
-                continue;
-            }
-
-            if inner == quote {
-                if chars.peek() == Some(&quote) {
-                    chars.next();
-                    value.push(quote);
-                    continue;
-                }
-                break;
-            }
-
-            value.push(inner);
-        }
-
-        normalized.push_str(&postgres_string_literal(&value));
-    }
-
-    normalized
-}
-
-fn postgres_string_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-/// Guesses the conflict target for a translated `ON DUPLICATE KEY UPDATE`.
-///
-/// PostgreSQL requires `ON CONFLICT` to name a target, but which key a duplicate
-/// would violate is a property of the schema, which the translator cannot see. The
-/// guess here is a starting point only: if PostgreSQL rejects it, the executor reads
-/// the table's real primary key and retries (`repair_on_conflict_target`). So prefer
-/// returning a plausible target over failing the statement outright.
-fn infer_on_conflict_target(
-    columns: &[String],
-    update_assignments: &[(String, String)],
-) -> Result<Vec<String>, MiddlewareError> {
-    if columns.len() == 1 {
-        return Ok(vec![columns[0].clone()]);
-    }
-
-    // A column the UPDATE assigns cannot be the conflict key, so prefer the first
-    // column that is only inserted.
-    let untouched = columns.iter().find(|column| {
-        update_assignments
-            .iter()
-            .all(|(assigned, _)| !assigned.eq_ignore_ascii_case(column))
-    });
-    if let Some(column) = untouched.or_else(|| columns.first()) {
-        return Ok(vec![column.clone()]);
-    }
-
-    Err(MiddlewareError::Translation(
-        "INSERT ... ON DUPLICATE KEY UPDATE requires at least one column".to_string(),
-    ))
-}
-
-fn translate_create_table(
-    create: &CreateTable,
-    warnings: &mut Vec<String>,
-) -> Result<String, MiddlewareError> {
-    if create.or_replace || create.external || create.dynamic || create.global.is_some()
-        || create.transient || create.volatile || create.iceberg || create.query.is_some()
-        || create.without_rowid || create.like.is_some() || create.clone.is_some()
-        || create.version.is_some() || create.comment.is_some() || create.on_commit.is_some()
-        || create.on_cluster.is_some() || create.primary_key.is_some() || create.order_by.is_some()
-        || create.partition_by.is_some() || create.cluster_by.is_some() || create.clustered_by.is_some()
-        || create.inherits.is_some() || create.partition_of.is_some() || create.for_values.is_some()
-        || create.strict || create.copy_grants || create.enable_schema_evolution.is_some()
-        || create.change_tracking.is_some() || create.data_retention_time_in_days.is_some()
-        || create.max_data_extension_time_in_days.is_some() || create.default_ddl_collation.is_some()
-        || create.with_aggregation_policy.is_some() || create.with_row_access_policy.is_some()
-        || create.with_tags.is_some() || create.external_volume.is_some() || create.base_location.is_some()
-        || create.catalog.is_some() || create.catalog_sync.is_some() || create.storage_serialization_policy.is_some()
-        || create.target_lag.is_some() || create.warehouse.is_some() || create.refresh_mode.is_some()
-        || create.initialize.is_some() || create.require_user
-    {
-        return Err(MiddlewareError::Translation(
-            "complex CREATE TABLE variants are not yet supported for PostgreSQL translation".to_string(),
-        ));
-    }
-
-    let mut rendered_items = Vec::new();
-    let mut extra_constraints = Vec::new();
-    let mut post_statements = Vec::new();
-
-    for column in &create.columns {
-        let (rendered, constraints) = translate_column(column, warnings)?;
-        rendered_items.push(rendered);
-        extra_constraints.extend(constraints);
-    }
-
-    for constraint in &create.constraints {
-        match constraint {
-            TableConstraint::Index(index) => {
-                post_statements.push(translate_inline_index(index, &create.name)?);
-                warnings.push(format!(
-                    "rewrote MySQL inline KEY/INDEX `{}` to a separate PostgreSQL CREATE INDEX statement",
-                    index.name.as_ref().map(|n| n.to_string()).unwrap_or_else(|| "<unnamed>".to_string())
-                ));
-            }
-            TableConstraint::Unique(unique) if unique_constraint_requires_post_index(unique) => {
-                post_statements.push(translate_unique_constraint_as_index(unique, &create.name)?);
-                warnings.push(format!(
-                    "rewrote MySQL UNIQUE KEY `{}` with index expressions to a separate PostgreSQL CREATE UNIQUE INDEX statement",
-                    unique
-                        .index_name
-                        .as_ref()
-                        .or(unique.name.as_ref())
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| "<unnamed>".to_string())
-                ));
-            }
-            _ => rendered_items.push(translate_table_constraint(constraint)?),
-        }
-    }
-    rendered_items.extend(extra_constraints);
-
-    if !matches!(create.table_options, sqlparser::ast::CreateTableOptions::None) {
-        warnings.push("stripped MySQL-specific CREATE TABLE options".to_string());
-    }
-
-    let temporary = if create.temporary { "TEMPORARY " } else { "" };
-    let if_not_exists = if create.if_not_exists { "IF NOT EXISTS " } else { "" };
-    let create_table_sql = format!(
-        "CREATE {temporary}TABLE {if_not_exists}{} ({})",
-        quote_object_name(&create.name),
-        rendered_items.join(", ")
-    );
-
-    if post_statements.is_empty() {
-        Ok(create_table_sql)
-    } else {
-        let mut statements = vec![create_table_sql];
-        statements.extend(post_statements);
-        Ok(statements.join("; "))
-    }
-}
-
-fn translate_alter_table(
-    alter: &AlterTable,
-    warnings: &mut Vec<String>,
-) -> Result<String, MiddlewareError> {
-    if alter.table_type.is_some() || alter.location.is_some() || alter.on_cluster.is_some() {
-        return Err(MiddlewareError::Translation(
-            "complex ALTER TABLE variants are not yet supported for PostgreSQL translation".to_string(),
-        ));
-    }
-
-    let mut operations = Vec::new();
-    let mut post_statements = Vec::new();
-
-    for operation in &alter.operations {
-        match operation {
-            AlterTableOperation::AddConstraint {
-                constraint: TableConstraint::Index(index),
-                not_valid,
-            } => {
-                if *not_valid {
-                    return Err(MiddlewareError::Translation(format!(
-                        "MySQL ADD INDEX `{}` cannot be marked NOT VALID in PostgreSQL translation",
-                        index.name.as_ref().map(|n| n.to_string()).unwrap_or_else(|| "<unnamed>".to_string())
-                    )));
-                }
-                post_statements.push(translate_inline_index(index, &alter.name)?);
-                warnings.push(format!(
-                    "rewrote MySQL ALTER TABLE ADD KEY/INDEX `{}` to a separate PostgreSQL CREATE INDEX statement",
-                    index.name.as_ref().map(|n| n.to_string()).unwrap_or_else(|| "<unnamed>".to_string())
-                ));
-            }
-            AlterTableOperation::AddConstraint {
-                constraint,
-                not_valid,
-            } => {
-                let not_valid = if *not_valid { " NOT VALID" } else { "" };
-                operations.push(format!("ADD {}{not_valid}", translate_table_constraint(constraint)?));
-            }
-            AlterTableOperation::AddColumn {
-                if_not_exists,
-                column_def,
-                column_position,
-                ..
-            } => {
-                let (mut rendered_column, constraints) = translate_column(column_def, warnings)?;
-                // MySQL backfills a new NOT NULL column with the type's implicit
-                // default ('' or 0) on an existing table; PostgreSQL rejects the
-                // statement instead. Supplying the same default reproduces MySQL's
-                // result rather than failing a migration that works upstream.
-                if let Some(default) = implicit_default_for_added_not_null_column(column_def) {
-                    rendered_column.push_str(&format!(" DEFAULT {default}"));
-                    warnings.push(format!(
-                        "added MySQL implicit default {default} to NOT NULL column `{}` so existing rows can be backfilled",
-                        column_def.name
-                    ));
-                }
-                let if_not_exists = if *if_not_exists { "IF NOT EXISTS " } else { "" };
-                operations.push(format!("ADD COLUMN {if_not_exists}{rendered_column}"));
-                for constraint in constraints {
-                    operations.push(format!("ADD {constraint}"));
-                }
-                if column_position.is_some() {
-                    warnings.push(format!(
-                        "dropped MySQL column position clause from ALTER TABLE ADD COLUMN `{}`",
-                        column_def.name
-                    ));
-                }
-            }
-            AlterTableOperation::ModifyColumn {
-                col_name,
-                data_type,
-                options,
-                column_position,
-            } => {
-                operations.extend(translate_modify_column(
-                    col_name,
-                    data_type,
-                    options,
-                    column_position.as_ref(),
-                    warnings,
-                )?);
-            }
-            AlterTableOperation::DropForeignKey { name, .. } => {
-                // MySQL names the constraint; PostgreSQL drops it as a constraint
-                // rather than with a FOREIGN KEY keyword.
-                operations.push(format!("DROP CONSTRAINT {}", quote_ident_name(name)));
-                warnings.push(
-                    "rewrote MySQL DROP FOREIGN KEY to PostgreSQL DROP CONSTRAINT".to_string(),
-                );
-            }
-            AlterTableOperation::DropPrimaryKey { .. } => {
-                // PostgreSQL drops a primary key by constraint name, which MySQL
-                // does not mention. PostgreSQL names one `<table>_pkey` unless it
-                // was given an explicit name, so that is what is targeted. IF
-                // EXISTS is deliberately omitted: a differently named key should
-                // fail loudly rather than silently leave the key in place.
-                let bare_table = alter
-                    .name
-                    .0
-                    .last()
-                    .map(|part| part.to_string().trim_matches('`').trim_matches('"').to_string())
-                    .unwrap_or_default();
-                operations.push(format!(
-                    "DROP CONSTRAINT {}",
-                    quote_ident(&format!("{bare_table}_pkey"))
-                ));
-                warnings.push(format!(
-                    "rewrote MySQL DROP PRIMARY KEY to DROP CONSTRAINT `{bare_table}_pkey`, PostgreSQL's default name for one"
-                ));
-            }
-            AlterTableOperation::DropIndex { name } => {
-                post_statements.push(format!(
-                    "DROP INDEX {}",
-                    quote_ident(&prefixed_index_name(&alter.name, Some(&name.to_string()), "idx"))
-                ));
-                warnings.push(format!(
-                    "rewrote MySQL ALTER TABLE DROP INDEX `{}` to a separate PostgreSQL DROP INDEX statement",
-                    name
-                ));
-            }
-            other => operations.push(other.to_string()),
-        }
-    }
-
-    let if_exists = if alter.if_exists { "IF EXISTS " } else { "" };
-    let only = if alter.only { "ONLY " } else { "" };
-
-    let mut statements = Vec::new();
-    if !operations.is_empty() {
-        statements.push(format!(
-            "ALTER TABLE {if_exists}{only}{} {}",
-            quote_object_name(&alter.name),
-            operations.join(", ")
-        ));
-    }
-    statements.extend(post_statements);
-
-    if statements.is_empty() {
-        return Err(MiddlewareError::Translation(
-            "ALTER TABLE statement did not contain translatable operations".to_string(),
-        ));
-    }
-
-    Ok(statements.join("; "))
-}
-
-fn translate_modify_column(
-    col_name: &sqlparser::ast::Ident,
-    data_type: &DataType,
-    options: &[ColumnOption],
-    column_position: Option<&sqlparser::ast::MySQLColumnPosition>,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<String>, MiddlewareError> {
-    let mut extra_constraints = Vec::new();
-    let translated_type = translate_data_type(
-        &col_name.value,
-        data_type,
-        &mut extra_constraints,
-        warnings,
-    );
-    let quoted_name = quote_ident(&col_name.value);
-    let mut operations = vec![format!("ALTER COLUMN {quoted_name} TYPE {translated_type}")];
-    let mut nullability = None;
-    let mut default = None;
-    let mut saw_default = false;
-
-    for option in options {
-        match option {
-            ColumnOption::Null => nullability = Some(true),
-            ColumnOption::NotNull => nullability = Some(false),
-            ColumnOption::Default(expr) => {
-                saw_default = true;
-                default = Some(expr.to_string());
-            }
-            ColumnOption::CharacterSet(_) | ColumnOption::Collation(_) => {
-                warnings.push(format!(
-                    "dropped MySQL character set/collation option from ALTER TABLE MODIFY COLUMN `{}`",
-                    col_name
-                ));
-            }
-            ColumnOption::Comment(_) => {
-                warnings.push(format!(
-                    "dropped MySQL column comment from ALTER TABLE MODIFY COLUMN `{}`",
-                    col_name
-                ));
-            }
-            ColumnOption::OnUpdate(_) => {
-                warnings.push(format!(
-                    "dropped MySQL ON UPDATE clause from ALTER TABLE MODIFY COLUMN `{}`; PostgreSQL requires a trigger for equivalent behavior",
-                    col_name
-                ));
-            }
-            ColumnOption::DialectSpecific(tokens) if is_auto_increment(tokens) => {
-                return Err(MiddlewareError::Translation(format!(
-                    "AUTO_INCREMENT cannot be applied by ALTER TABLE MODIFY COLUMN `{}` without recreating identity metadata",
-                    col_name
-                )));
-            }
-            other => {
-                return Err(MiddlewareError::Translation(format!(
-                    "ALTER TABLE MODIFY COLUMN `{}` option `{}` is not supported yet",
-                    col_name, other
-                )));
-            }
-        }
-    }
-
-    match nullability {
-        Some(false) => operations.push(format!("ALTER COLUMN {quoted_name} SET NOT NULL")),
-        Some(true) => operations.push(format!("ALTER COLUMN {quoted_name} DROP NOT NULL")),
-        None => operations.push(format!("ALTER COLUMN {quoted_name} DROP NOT NULL")),
-    }
-
-    if saw_default {
-        operations.push(format!(
-            "ALTER COLUMN {quoted_name} SET DEFAULT {}",
-            default.unwrap_or_else(|| "NULL".to_string())
-        ));
-    } else {
-        operations.push(format!("ALTER COLUMN {quoted_name} DROP DEFAULT"));
-    }
-
-    for constraint in extra_constraints {
-        operations.push(format!("ADD {constraint}"));
-    }
-
-    if column_position.is_some() {
-        warnings.push(format!(
-            "dropped MySQL column position clause from ALTER TABLE MODIFY COLUMN `{}`",
-            col_name
-        ));
-    }
-
-    Ok(operations)
-}
-
-
-/// MySQL's implicit default for a column added as NOT NULL without one.
-///
-/// Returns None when there is no safe equivalent - dates in particular, where
-/// MySQL's "zero date" has no PostgreSQL counterpart - so those still fail
-/// loudly rather than silently storing something different.
-fn implicit_default_for_added_not_null_column(column_def: &ColumnDef) -> Option<&'static str> {
-    let not_null = column_def
-        .options
-        .iter()
-        .any(|option| matches!(option.option, ColumnOption::NotNull));
-    if !not_null {
-        return None;
-    }
-    let has_default = column_def
-        .options
-        .iter()
-        .any(|option| matches!(option.option, ColumnOption::Default(_)));
-    if has_default {
-        return None;
-    }
-
-    // Matched on the rendered type name rather than the AST variants, which
-    // differ between sqlparser releases for the unsigned integer types.
-    let type_name = column_def.data_type.to_string().to_ascii_lowercase();
-    const STRINGY: &[&str] = &["char", "varchar", "character", "text", "tinytext", "mediumtext", "longtext", "enum", "set"];
-    const NUMERIC: &[&str] = &[
-        "tinyint", "smallint", "mediumint", "int", "integer", "bigint",
-        "float", "real", "double", "decimal", "numeric", "bit", "year",
-    ];
-    let head = type_name
-        .split(|c: char| c == '(' || c == ' ')
-        .next()
-        .unwrap_or("")
-        .to_string();
-
-    if STRINGY.contains(&head.as_str()) {
-        return Some("''");
-    }
-    if NUMERIC.contains(&head.as_str()) {
-        return Some("0");
-    }
-    if head == "blob" || head == "tinyblob" || head == "mediumblob" || head == "longblob" || head == "bytea" {
-        return Some("''::bytea");
-    }
-    None
-}
 
 /// `RENAME TABLE a TO b[, c TO d]` -> one `ALTER TABLE ... RENAME TO ...` each.
 ///
@@ -3360,168 +3073,37 @@ fn translate_rename_table(
         .iter()
         .map(|rename| {
             format!(
-                "ALTER TABLE {} RENAME TO {}",
-                quote_object_name(&rename.old_name),
-                // PostgreSQL takes a bare name here, not a qualified one.
-                rename
-                    .new_name
-                    .0
-                    .last()
-                    .map(|part| quote_ident(part.to_string().trim_matches('`').trim_matches('"')))
-                    .unwrap_or_else(|| quote_object_name(&rename.new_name)),
+                "CALL mw_rename_table({}, {})",
+                sql_string_literal(&quote_object_name(&rename.old_name)),
+                sql_string_literal(&rename.new_name.0.last().map(|part| part.to_string().trim_matches('`').trim_matches('"').to_string()).unwrap_or_default()),
             )
         })
         .collect::<Vec<_>>()
         .join("; ");
 
-    warnings.push("rewrote MySQL RENAME TABLE to ALTER TABLE ... RENAME TO".to_string());
+    warnings.push("rewrote MySQL RENAME TABLE to a procedure that also renames the indexes".to_string());
     Ok(statements)
 }
 
-/// MySQL's `information_schema.statistics` rendered from the PostgreSQL catalog.
-///
-/// PostgreSQL has no such view, and clients (Laravel's schema builder among
-/// them) read it to discover a table's indexes. The column names, and the 0/1
-/// sense of `non_unique`, follow MySQL; a primary key is reported under the name
-/// `PRIMARY`, as MySQL does, rather than PostgreSQL's `<table>_pkey`.
-const INFORMATION_SCHEMA_STATISTICS_VIEW: &str = "( \
-    SELECT n.nspname AS table_schema, \
-           t.relname AS table_name, \
-           CASE WHEN ix.indisprimary THEN 'PRIMARY' ELSE i.relname END AS index_name, \
-           a.attname AS column_name, \
-           k.ordinality AS seq_in_index, \
-           CASE WHEN am.amname = 'btree' THEN 'BTREE' ELSE upper(am.amname) END AS index_type, \
-           NOT ix.indisunique AS non_unique, \
-           CASE WHEN ix.indisunique THEN 0 ELSE 1 END AS non_unique_int, \
-           NULL::bigint AS cardinality, \
-           NULL::bigint AS sub_part, \
-           CASE WHEN a.attnotnull THEN '' ELSE 'YES' END AS nullable, \
-           'A' AS collation \
-    FROM pg_index ix \
-    JOIN pg_class t ON t.oid = ix.indrelid \
-    JOIN pg_class i ON i.oid = ix.indexrelid \
-    JOIN pg_namespace n ON n.oid = t.relnamespace \
-    JOIN pg_am am ON am.oid = i.relam \
-    JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ordinality) ON TRUE \
-    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
-)";
-
-/// MySQL's extra `information_schema.columns` columns, added to PostgreSQL's.
-///
-/// PostgreSQL implements the standard columns but not MySQL's additions, and
-/// clients read them to reconstruct a column's declared type: `column_type`
-/// (`varchar(191)` where the standard `data_type` says `character varying`),
-/// `extra` (`auto_increment`), `column_comment` and `column_key`. Everything
-/// PostgreSQL already provides is passed through with `c.*`, so queries that
-/// only use the standard columns are unaffected.
-const INFORMATION_SCHEMA_COLUMNS_VIEW: &str = "( \
-    SELECT c.*, \
-           CASE \
-               WHEN c.data_type = 'integer' THEN 'int(11)' \
-               WHEN c.data_type = 'smallint' THEN 'smallint(6)' \
-               WHEN c.data_type = 'bigint' THEN 'bigint(20)' \
-               WHEN c.data_type = 'boolean' THEN 'tinyint(1)' \
-               WHEN c.data_type = 'text' THEN 'mediumtext' \
-               WHEN c.data_type = 'double precision' THEN 'double' \
-               WHEN c.data_type = 'real' THEN 'float' \
-               WHEN c.data_type = 'bytea' THEN 'blob' \
-               WHEN c.data_type = 'character varying' AND c.character_maximum_length IS NOT NULL \
-                   THEN 'varchar(' || c.character_maximum_length || ')' \
-               WHEN c.data_type = 'character varying' THEN 'varchar(255)' \
-               WHEN c.data_type = 'character' AND c.character_maximum_length IS NOT NULL \
-                   THEN 'char(' || c.character_maximum_length || ')' \
-               WHEN c.data_type = 'numeric' AND c.numeric_precision IS NOT NULL \
-                   THEN 'decimal(' || c.numeric_precision || ',' || COALESCE(c.numeric_scale, 0) || ')' \
-               WHEN c.data_type LIKE 'timestamp%' THEN 'datetime' \
-               WHEN c.data_type LIKE 'time%' THEN 'time' \
-               ELSE c.data_type \
-           END AS column_type, \
-           CASE \
-               WHEN c.is_identity = 'YES' THEN 'auto_increment' \
-               WHEN c.column_default LIKE 'nextval(%' THEN 'auto_increment' \
-               ELSE '' \
-           END AS extra, \
-           '' AS column_comment, \
-           '' AS column_key, \
-           '' AS privileges \
-    FROM information_schema.columns c \
-)";
-
-/// Decide whether the text following a rewritten table reference is an alias.
-///
-/// The Rust regex crate has no lookahead, so the trailing word is captured and
-/// checked here: `FROM information_schema.columns WHERE ...` must not treat
-/// WHERE as an alias. Returns (alias, text to re-emit after it).
-fn derived_table_alias<'a>(captured: Option<&'a str>, default: &str) -> (String, &'a str) {
-    const KEYWORDS: &[&str] = &[
-        "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT",
-        "EXCEPT", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "ON", "USING",
-        "WINDOW", "FOR", "AND", "OR", "SET", "RETURNING", "LATERAL",
-    ];
-
-    let Some(raw) = captured else {
-        return (default.to_string(), "");
-    };
-    let trimmed = raw.trim();
-    let candidate = trimmed
-        .strip_prefix("AS ")
-        .or_else(|| trimmed.strip_prefix("as "))
-        .unwrap_or(trimmed)
-        .trim()
-        .trim_matches('`')
-        .trim_matches('"');
-
-    if candidate.is_empty() || KEYWORDS.contains(&candidate.to_ascii_uppercase().as_str()) {
-        // Not an alias: keep the captured text where it was.
-        (default.to_string(), raw)
-    } else {
-        (candidate.to_string(), "")
-    }
-}
-
-/// Replace references to MySQL-only information_schema views with equivalents
-/// built from the PostgreSQL catalog.
+/// Points queries on `information_schema` at the middleware's own version of the views,
+/// which have MySQL's columns and report MySQL's types.
 fn rewrite_mysql_information_schema_views(sql: &str, warnings: &mut Vec<String>) -> String {
-    // Applied after translation, so the identifier may already be quoted. Any
-    // alias that follows is preserved, since a derived table needs exactly one.
-    let statistics = Regex::new(
-        r#"(?i)[`"]?information_schema[`"]?\s*\.\s*[`"]?statistics[`"]?(\s+(?:AS\s+)?[`"]?[A-Za-z_][A-Za-z0-9_$]*[`"]?)?"#,
-    )
-    .expect("valid information_schema.statistics regex");
-    let columns = Regex::new(
-        r#"(?i)[`"]?information_schema[`"]?\s*\.\s*[`"]?columns[`"]?(\s+(?:AS\s+)?[`"]?[A-Za-z_][A-Za-z0-9_$]*[`"]?)?"#,
-    )
-    .expect("valid information_schema.columns regex");
-
-    let mut out = sql.to_string();
-
-    if statistics.is_match(&out) {
-        warnings.push(
-            "rewrote MySQL information_schema.statistics to a PostgreSQL catalog query".to_string(),
-        );
-        out = statistics
-            .replace_all(&out, |caps: &Captures| {
-                let (alias, rest) = derived_table_alias(caps.get(1).map(|m| m.as_str()), "statistics");
-                format!("{INFORMATION_SCHEMA_STATISTICS_VIEW} AS {alias}{rest}")
-            })
-            .to_string();
+    static VIEWS: OnceLock<Regex> = OnceLock::new();
+    let views = VIEWS.get_or_init(|| {
+        Regex::new(
+            r#"(?i)["`]?\binformation_schema["`]?\s*\.\s*["`]?(tables|columns|statistics|schemata|key_column_usage|referential_constraints|table_constraints|engines|plugins|processlist|triggers|routines|parameters|events|partitions|character_sets|collations|views|user_privileges|schema_privileges|table_privileges)\b["`]?"#,
+        )
+        .expect("valid information_schema regex")
+    });
+    if !views.is_match(sql) {
+        return sql.to_string();
     }
-
-    // Skip the view's own FROM clause, or the rewrite would recurse.
-    if columns.is_match(&out) && !out.contains("AS column_type") {
-        warnings.push(
-            "extended information_schema.columns with MySQL's column_type/extra columns"
-                .to_string(),
-        );
-        out = columns
-            .replace_all(&out, |caps: &Captures| {
-                let (alias, rest) = derived_table_alias(caps.get(1).map(|m| m.as_str()), "columns");
-                format!("{INFORMATION_SCHEMA_COLUMNS_VIEW} AS {alias}{rest}")
-            })
-            .to_string();
-    }
-
-    out
+    warnings.push("answered information_schema from the MySQL-shaped catalog views".to_string());
+    // Clients write its columns in upper case, which counts once they are quoted.
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    let quoted = QUOTED.get_or_init(|| Regex::new(r#"'[^']*'|"[A-Z][A-Z_]*""#).expect("valid quoted identifier regex"));
+    let sql = quoted.replace_all(sql, |caps: &Captures<'_>| if caps[0].starts_with('"') { caps[0].to_ascii_lowercase() } else { caps[0].to_string() }).into_owned();
+    views.replace_all(&sql, |caps: &Captures| format!("mysql2pg.{}", caps[1].to_lowercase())).into_owned()
 }
 
 /// Split a GROUP_CONCAT argument on its SEPARATOR clause.
@@ -3549,7 +3131,7 @@ fn split_off_order_by(expr: &str) -> Option<(String, String)> {
             ')' if !in_string => depth -= 1,
             _ => {}
         }
-        if !in_string && depth == 0 && upper[idx..].starts_with("ORDER BY") {
+        if !in_string && depth == 0 && upper.as_bytes()[idx..].starts_with(b"ORDER BY") {
             let before = expr[..idx].trim_end();
             let after = expr[idx + "ORDER BY".len()..].trim();
             if !before.is_empty() && !after.is_empty() {
@@ -3596,226 +3178,14 @@ fn translate_update(
     Ok(stmt.to_string())
 }
 
-fn translate_table_constraint(constraint: &TableConstraint) -> Result<String, MiddlewareError> {
-    match constraint {
-        TableConstraint::Unique(unique) => {
-            let name = unique
-                .name
-                .as_ref()
-                .map(|name| format!("CONSTRAINT {} ", quote_ident_name(name)))
-                .unwrap_or_default();
-            let columns = unique
-                .columns
-                .iter()
-                .map(render_index_column)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let nulls_distinct = unique.nulls_distinct.to_string();
-            let characteristics = unique
-                .characteristics
-                .as_ref()
-                .map(|value| format!(" {value}"))
-                .unwrap_or_default();
-            Ok(format!("{name}UNIQUE{nulls_distinct} ({columns}){characteristics}"))
-        }
-        TableConstraint::PrimaryKey(primary_key) => {
-            let name = primary_key
-                .name
-                .as_ref()
-                .map(|name| format!("CONSTRAINT {} ", quote_ident_name(name)))
-                .unwrap_or_default();
-            let columns = primary_key
-                .columns
-                .iter()
-                .map(render_index_column)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let characteristics = primary_key
-                .characteristics
-                .as_ref()
-                .map(|value| format!(" {value}"))
-                .unwrap_or_default();
-            Ok(format!("{name}PRIMARY KEY ({columns}){characteristics}"))
-        }
-        TableConstraint::ForeignKey(foreign_key) => {
-            let name = foreign_key
-                .name
-                .as_ref()
-                .map(|name| format!("CONSTRAINT {} ", quote_ident_name(name)))
-                .unwrap_or_default();
-            let columns = foreign_key
-                .columns
-                .iter()
-                .map(quote_ident_name)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let referred_columns = foreign_key
-                .referred_columns
-                .iter()
-                .map(quote_ident_name)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let match_kind = foreign_key
-                .match_kind
-                .as_ref()
-                .map(|value| format!(" {value}"))
-                .unwrap_or_default();
-            let on_delete = foreign_key
-                .on_delete
-                .as_ref()
-                .map(|value| format!(" ON DELETE {value}"))
-                .unwrap_or_default();
-            let on_update = foreign_key
-                .on_update
-                .as_ref()
-                .map(|value| format!(" ON UPDATE {value}"))
-                .unwrap_or_default();
-            let characteristics = foreign_key
-                .characteristics
-                .as_ref()
-                .map(|value| format!(" {value}"))
-                .unwrap_or_default();
-            Ok(format!(
-                "{name}FOREIGN KEY ({columns}) REFERENCES {} ({referred_columns}){match_kind}{on_delete}{on_update}{characteristics}",
-                quote_object_name(&foreign_key.foreign_table)
-            ))
-        }
-        TableConstraint::Check(check) => {
-            let name = check
-                .name
-                .as_ref()
-                .map(|name| format!("CONSTRAINT {} ", quote_ident_name(name)))
-                .unwrap_or_default();
-            Ok(format!("{name}CHECK ({})", check.expr))
-        }
-        TableConstraint::Index(_) => Err(MiddlewareError::Translation(
-            "MySQL KEY/INDEX constraint should be handled before table constraint rendering".to_string(),
-        )),
-        TableConstraint::FulltextOrSpatial(index) => Err(MiddlewareError::Translation(format!(
-            "MySQL FULLTEXT/SPATIAL constraint `{}` is not supported in PostgreSQL translation",
-            index.opt_index_name.as_ref().map(|n| n.to_string()).unwrap_or_else(|| "<unnamed>".to_string())
-        ))),
-    }
-}
-
-fn translate_inline_index(index: &IndexConstraint, table_name: &ObjectName) -> Result<String, MiddlewareError> {
-    if !index.index_options.is_empty() {
-        return Err(MiddlewareError::Translation(format!(
-            "MySQL inline KEY/INDEX `{}` with index options is not supported yet",
-            index.name.as_ref().map(|n| n.to_string()).unwrap_or_else(|| "<unnamed>".to_string())
-        )));
-    }
-
-    if let Some(index_type) = &index.index_type {
-        return Err(MiddlewareError::Translation(format!(
-            "MySQL inline KEY/INDEX `{}` USING {index_type} is not supported yet",
-            index.name.as_ref().map(|n| n.to_string()).unwrap_or_else(|| "<unnamed>".to_string())
-        )));
-    }
-
-    let index_name = index
-        .name
-        .as_ref()
-        .map(ToString::to_string);
-    let index_name = prefixed_index_name(table_name, index_name.as_deref(), "idx");
-    let columns = index
-        .columns
-        .iter()
-        .map(render_index_for_create_index)
-        .collect::<Result<Vec<_>, _>>()?
-        .join(", ");
-
-    Ok(format!(
-        "CREATE INDEX {} ON {} ({columns})",
-        quote_ident(&index_name),
-        quote_object_name(table_name)
-    ))
-}
-
-fn translate_unique_constraint_as_index(
-    unique: &UniqueConstraint,
-    table_name: &ObjectName,
-) -> Result<String, MiddlewareError> {
-    if !unique.index_options.is_empty() {
-        return Err(MiddlewareError::Translation(format!(
-            "MySQL UNIQUE KEY `{}` with index options is not supported yet",
-            unique
-                .index_name
-                .as_ref()
-                .or(unique.name.as_ref())
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "<unnamed>".to_string())
-        )));
-    }
-
-    if unique.index_type.is_some() {
-        return Err(MiddlewareError::Translation(format!(
-            "MySQL UNIQUE KEY `{}` USING <index type> is not supported yet",
-            unique
-                .index_name
-                .as_ref()
-                .or(unique.name.as_ref())
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "<unnamed>".to_string())
-        )));
-    }
-
-    if unique.characteristics.is_some()
-        || !matches!(unique.nulls_distinct, sqlparser::ast::NullsDistinctOption::None)
-    {
-        return Err(MiddlewareError::Translation(format!(
-            "MySQL UNIQUE KEY `{}` with PostgreSQL-specific constraint options is not supported in expression-index rewriting",
-            unique
-                .index_name
-                .as_ref()
-                .or(unique.name.as_ref())
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "<unnamed>".to_string())
-        )));
-    }
-
-    let index_name = unique
-        .index_name
-        .as_ref()
-        .or(unique.name.as_ref())
-        .map(ToString::to_string);
-    let index_name = prefixed_index_name(table_name, index_name.as_deref(), "uniq_idx");
-    let columns = unique
-        .columns
-        .iter()
-        .map(render_index_for_create_index)
-        .collect::<Result<Vec<_>, _>>()?
-        .join(", ");
-
-    Ok(format!(
-        "CREATE UNIQUE INDEX {} ON {} ({columns})",
-        quote_ident(&index_name),
-        quote_object_name(table_name)
-    ))
-}
-
-fn object_name_tail(name: &ObjectName) -> String {
+pub(crate) fn object_name_tail(name: &ObjectName) -> String {
     name.0
         .last()
         .map(ToString::to_string)
         .unwrap_or_else(|| name.to_string())
 }
 
-fn prefixed_index_name(table_name: &ObjectName, index_name: Option<&str>, fallback_suffix: &str) -> String {
-    let table_index_prefix = sanitize_identifier_for_index_name(&object_name_tail(table_name));
-    index_name
-        .map(sanitize_identifier_for_index_name)
-        .map(|sanitized| {
-            if sanitized.starts_with(&format!("{table_index_prefix}_")) {
-                sanitized
-            } else {
-                format!("{table_index_prefix}_{sanitized}")
-            }
-        })
-        .unwrap_or_else(|| format!("{table_index_prefix}_{fallback_suffix}"))
-}
-
-fn sanitize_identifier_for_index_name(name: &str) -> String {
+pub(crate) fn sanitize_identifier_for_index_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -3827,72 +3197,15 @@ fn sanitize_identifier_for_index_name(name: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
-fn translate_column(column: &ColumnDef, warnings: &mut Vec<String>) -> Result<(String, Vec<String>), MiddlewareError> {
-    let mut extra_constraints = Vec::new();
-    let mut auto_increment = false;
-    let mut rendered_options = Vec::new();
-
-    let translated_type = translate_data_type(&column.name.to_string(), &column.data_type, &mut extra_constraints, warnings);
-
-    for option in &column.options {
-        match &option.option {
-            ColumnOption::DialectSpecific(tokens) if is_auto_increment(tokens) => {
-                auto_increment = true;
-                warnings.push(format!(
-                    "rewrote AUTO_INCREMENT on column `{}` to PostgreSQL identity",
-                    column.name
-                ));
-            }
-            ColumnOption::OnUpdate(_) => {
-                warnings.push(format!(
-                    "dropped MySQL ON UPDATE clause from column `{}`; PostgreSQL requires a trigger for equivalent behavior",
-                    column.name
-                ));
-            }
-            ColumnOption::CharacterSet(_) | ColumnOption::Collation(_) => {
-                warnings.push(format!(
-                    "dropped MySQL character set/collation column option from `{}`",
-                    column.name
-                ));
-            }
-            ColumnOption::Comment(_) => {
-                warnings.push(format!(
-                    "dropped MySQL column comment from `{}`",
-                    column.name
-                ));
-            }
-            ColumnOption::Invisible => {
-                warnings.push(format!(
-                    "dropped MySQL INVISIBLE column attribute from `{}`",
-                    column.name
-                ));
-            }
-            other => rendered_options.push(other.to_string()),
-        }
-    }
-
-    if auto_increment {
-        rendered_options.push("GENERATED BY DEFAULT AS IDENTITY".to_string());
-    }
-
-    let mut rendered = format!("{} {}", quote_ident(&column.name.value), translated_type);
-    if !rendered_options.is_empty() {
-        rendered.push(' ');
-        rendered.push_str(&rendered_options.join(" "));
-    }
-
-    Ok((rendered, extra_constraints))
-}
-
-fn is_auto_increment(tokens: &[sqlparser::tokenizer::Token]) -> bool {
+pub(crate) fn is_auto_increment(tokens: &[sqlparser::tokenizer::Token]) -> bool {
     tokens.len() == 1 && tokens[0].to_string().eq_ignore_ascii_case("AUTO_INCREMENT")
 }
 
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn quote_object_name(name: &ObjectName) -> String {
+pub(crate) fn quote_object_name(name: &ObjectName) -> String {
     name.0
         .iter()
         .map(|part| {
@@ -3904,66 +3217,7 @@ fn quote_object_name(name: &ObjectName) -> String {
         .join(".")
 }
 
-fn quote_ident_name(name: &sqlparser::ast::Ident) -> String {
-    quote_ident(&name.value)
-}
-
-fn render_index_column(name: &sqlparser::ast::IndexColumn) -> String {
-    let column = quote_ident(
-        &name
-            .column
-            .expr
-            .to_string()
-            .trim_matches('`')
-            .trim_matches('"')
-            .to_string(),
-    );
-    let order = name
-        .column
-        .options
-        .asc
-        .map(|asc| if asc { " ASC" } else { " DESC" })
-        .unwrap_or_default();
-    let operator_class = name
-        .operator_class
-        .as_ref()
-        .map(|class| format!(" {}", quote_object_name(class)))
-        .unwrap_or_default();
-    format!("{column}{order}{operator_class}")
-}
-
-fn unique_constraint_requires_post_index(unique: &UniqueConstraint) -> bool {
-    unique.columns.iter().any(index_column_uses_expression)
-}
-
-fn index_column_uses_expression(name: &sqlparser::ast::IndexColumn) -> bool {
-    !matches!(name.column.expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-}
-
-fn render_index_for_create_index(
-    name: &sqlparser::ast::IndexColumn,
-) -> Result<String, MiddlewareError> {
-    let (target, is_expression) = render_index_target_expr(&name.column.expr)?;
-    let target = if is_expression {
-        format!("({target})")
-    } else {
-        target
-    };
-    let order = name
-        .column
-        .options
-        .asc
-        .map(|asc| if asc { " ASC" } else { " DESC" })
-        .unwrap_or_default();
-    let operator_class = name
-        .operator_class
-        .as_ref()
-        .map(|class| format!(" {}", quote_object_name(class)))
-        .unwrap_or_default();
-    Ok(format!("{target}{order}{operator_class}"))
-}
-
-fn render_index_target_expr(expr: &Expr) -> Result<(String, bool), MiddlewareError> {
+pub(crate) fn render_index_target_expr(expr: &Expr) -> Result<(String, bool), MiddlewareError> {
     match expr {
         Expr::Identifier(ident) => Ok((quote_ident(&ident.value), false)),
         Expr::CompoundIdentifier(parts) => Ok((
@@ -4034,7 +3288,7 @@ fn render_mysql_prefix_index_expr(
     ))
 }
 
-fn translate_data_type(
+pub(crate) fn translate_data_type(
     column_name: &str,
     data_type: &DataType,
     extra_constraints: &mut Vec<String>,
@@ -4115,7 +3369,10 @@ fn translate_data_type(
         DataType::Real | DataType::Float4 | DataType::Float32 => "REAL".to_string(),
         DataType::Double(info) => render_double_type(info, false),
         DataType::DoublePrecision | DataType::Float8 | DataType::Float64 => "DOUBLE PRECISION".to_string(),
-        DataType::Bool => "BOOLEAN".to_string(),
+        // BOOLEAN is a synonym for TINYINT(1): it holds any small integer, and
+        // applications compare it with and assign it numbers.
+        DataType::Bool | DataType::Boolean => "SMALLINT".to_string(),
+        DataType::Bit(_) => "BIGINT".to_string(),
         DataType::Enum(values, _) => {
             warnings.push(format!(
                 "rewrote MySQL ENUM column `{column_name}` to TEXT with a CHECK constraint"
@@ -4132,8 +3389,19 @@ fn translate_data_type(
         DataType::JSON => "JSONB".to_string(),
         DataType::TinyText | DataType::MediumText | DataType::LongText | DataType::Text | DataType::String(_) => "TEXT".to_string(),
         DataType::Binary(_) | DataType::Varbinary(_) | DataType::Blob(_) | DataType::TinyBlob | DataType::MediumBlob | DataType::LongBlob | DataType::Bytes(_) => "BYTEA".to_string(),
-        DataType::Datetime(precision) => render_timestamp_type(*precision, false),
-        DataType::Timestamp(precision, TimezoneInfo::None) => render_timestamp_type(*precision, false),
+        // Without a precision MySQL keeps whole seconds.
+        DataType::Datetime(precision) => render_timestamp_type(Some(precision.unwrap_or(0)), false),
+        DataType::Timestamp(precision, TimezoneInfo::None) => render_timestamp_type(Some(precision.unwrap_or(0)), false),
+        DataType::Time(precision, TimezoneInfo::None) => format!("TIME({})", precision.unwrap_or(0)),
+        // MySQL strips CHAR's padding when reading; PostgreSQL returns it.
+        DataType::Char(length) | DataType::Character(length) => match length {
+            // CHAR(0) can only hold ''.
+            Some(length) if length.to_string() == "0" => "VARCHAR(1)".to_string(),
+            Some(length) => format!("VARCHAR({length})"),
+            None => "VARCHAR(1)".to_string(),
+        },
+        DataType::Nvarchar(Some(length)) => format!("VARCHAR({length})"),
+        DataType::Custom(name, _) if name.to_string().eq_ignore_ascii_case("YEAR") => "SMALLINT".to_string(),
         DataType::Timestamp(precision, _) => render_timestamp_type(*precision, true),
         _ => data_type.to_string(),
     }
@@ -4418,32 +3686,6 @@ fn rewrite_mysql_functions(sql: &str, warnings: &mut Vec<String>) -> String {
         }).to_string();
     }
 
-    let get_lock_re = Regex::new(r"(?i)\bGET_LOCK\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)").expect("valid regex");
-    if get_lock_re.is_match(&out) {
-        warnings.push("rewrote MySQL GET_LOCK(name, timeout) to PostgreSQL advisory locking".to_string());
-        out = get_lock_re
-            .replace_all(&out, |caps: &Captures| {
-                let name_expr = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                format!(
-                    "CASE WHEN pg_try_advisory_lock(hashtextextended(CAST({name_expr} AS text), 0)) THEN 1 ELSE 0 END"
-                )
-            })
-            .to_string();
-    }
-
-    let release_lock_re = Regex::new(r"(?i)\bRELEASE_LOCK\s*\(\s*([^)]+?)\s*\)").expect("valid regex");
-    if release_lock_re.is_match(&out) {
-        warnings.push("rewrote MySQL RELEASE_LOCK(name) to PostgreSQL advisory unlock".to_string());
-        out = release_lock_re
-            .replace_all(&out, |caps: &Captures| {
-                let name_expr = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                format!(
-                    "CASE WHEN pg_advisory_unlock(hashtextextended(CAST({name_expr} AS text), 0)) THEN 1 ELSE 0 END"
-                )
-            })
-            .to_string();
-    }
-
     out
 }
 
@@ -4661,6 +3903,18 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn shortens_only_long_names() {
+        let sql = "SELECT \"a\" IS NULL OR this_is_a_long_stretch_of_sql_between_two_names = 1 AND 2 = 2 AND \"b\" IS NULL";
+        assert_eq!(shorten_aliases(sql), sql);
+        let long = "x".repeat(70);
+        let literal = format!("SELECT '{long}'");
+        assert_eq!(shorten_aliases(&literal), literal);
+        let (one, two) = (shorten_aliases(&format!("\"{long}1\"")), shorten_aliases(&format!("\"{long}2\"")));
+        assert!(one.len() <= 65 && one != two);
+        assert_eq!(shorten_aliases(&format!("{long}1")), one.trim_matches('"'));
+    }
+
+    #[test]
     fn translates_limit_offset() {
         let result = translate_sql("SELECT * FROM users LIMIT 5, 10", &TranslatorConfig::default()).unwrap();
         assert_eq!(result.translated_sql, "SELECT * FROM users LIMIT 10 OFFSET 5");
@@ -4672,10 +3926,10 @@ mod tests {
             "SELECT IFNULL(name, 'x'), FROM_UNIXTIME(created_at), UNIX_TIMESTAMP(updated_at), RAND(), DATABASE() FROM users",
             &TranslatorConfig::default(),
         ).unwrap();
-        assert!(result.translated_sql.contains("COALESCE(name, 'x')"));
-        assert!(result.translated_sql.contains("TO_TIMESTAMP(created_at)"));
-        assert!(result.translated_sql.contains("EXTRACT(EPOCH FROM updated_at)"));
-        assert!(result.translated_sql.contains("RANDOM()"));
+        assert!(result.translated_sql.contains("COALESCE(mw_text(name), 'x')"));
+        assert!(result.translated_sql.contains("mw_from_unixtime("));
+        assert!(result.translated_sql.contains("mw_unix_timestamp(mw_ts(updated_at))"));
+        assert!(result.translated_sql.to_lowercase().contains("random()"));
         // Schemas are presented as databases, so DATABASE() is the current schema.
         assert!(result.translated_sql.contains("current_schema()"));
     }
@@ -4948,7 +4202,7 @@ mod tests {
         .unwrap();
         assert!(!result.translated_sql.contains("@idsub"));
         assert!(!result.translated_sql.contains(":="));
-        assert_eq!(result.translated_sql.matches("SUBSTRING(name, 20)").count(), 2);
+        assert_eq!(result.translated_sql.matches("mw_substr(mw_str(name), 20)").count(), 2);
         assert!(result.warnings.iter().any(|w| w.contains("session-variable")));
     }
 
@@ -4964,14 +4218,14 @@ mod tests {
 
     #[test]
     fn maps_mysql_cast_targets_onto_postgres_types() {
-        for (mysql_target, expected) in [("SIGNED", "BIGINT"), ("UNSIGNED", "BIGINT"), ("CHAR", "TEXT")] {
+        for (mysql_target, expected) in [("SIGNED", "mw_bigint(x)"), ("UNSIGNED", "mw_bigint(x)"), ("CHAR", "mw_text(x)")] {
             let result = translate_sql(
                 &format!("SELECT CAST(x AS {mysql_target}) FROM t"),
                 &TranslatorConfig::default(),
             )
             .unwrap();
             assert!(
-                result.translated_sql.contains(&format!("AS {expected}")),
+                result.translated_sql.contains(expected),
                 "CAST(x AS {mysql_target}) should become {expected}, got {}",
                 result.translated_sql
             );
@@ -4997,7 +4251,7 @@ mod tests {
             &TranslatorConfig::default(),
         )
         .unwrap();
-        assert!(result.translated_sql.contains("CAST(-1 AS TEXT)"));
+        assert!(result.translated_sql.contains("mw_text(-1)"));
     }
 
     #[test]
@@ -5011,8 +4265,8 @@ mod tests {
         )
         .unwrap();
         assert!(!result.translated_sql.contains("IF("));
-        assert!(result.translated_sql.contains("CAST(-1 AS TEXT)"));
-        assert!(result.translated_sql.contains("AS BIGINT"));
+        assert!(result.translated_sql.contains("mw_text(-1)"));
+        assert!(result.translated_sql.contains("mw_bigint("));
     }
 
     #[test]
@@ -5108,7 +4362,7 @@ mod tests {
     #[test]
     fn leaves_string_literals_unchanged_when_normalizing_booleans() {
         let result = translate_sql("SELECT true, false, 'true', \"false_value\" FROM flags", &TranslatorConfig::default()).unwrap();
-        assert!(result.translated_sql.contains("SELECT TRUE, FALSE, 'true', 'false_value' FROM flags"));
+        assert!(result.translated_sql.contains("SELECT 1, 0, 'true', 'false_value' FROM flags"));
     }
 
     #[test]
@@ -5144,9 +4398,9 @@ mod tests {
         assert!(result.translated_sql.contains("\"product_id\" BIGINT NOT NULL"));
         assert!(result.translated_sql.contains("\"customer_id\" BIGINT NOT NULL"));
         assert!(result.translated_sql.contains("\"status\" TEXT DEFAULT 'pending'"));
-        assert!(result.translated_sql.contains("CHECK (status IN ('pending', 'shipped', 'delivered', 'cancelled'))"));
-        assert!(result.translated_sql.contains("CHECK (product_id >= 0 AND product_id <= 4294967295)"));
-        assert!(result.translated_sql.contains("CHECK (customer_id >= 0 AND customer_id <= 4294967295)"));
+        assert!(result.translated_sql.contains("CHECK (\"status\" IN ('pending', 'shipped', 'delivered', 'cancelled'))"));
+        assert!(result.translated_sql.contains("CHECK (\"product_id\" >= 0 AND \"product_id\" <= 4294967295)"));
+        assert!(result.translated_sql.contains("CHECK (\"customer_id\" >= 0 AND \"customer_id\" <= 4294967295)"));
         assert!(!result.translated_sql.contains("AUTO_INCREMENT"));
         assert!(!result.translated_sql.contains("UNSIGNED"));
         assert!(!result.translated_sql.contains("ON UPDATE CURRENT_TIMESTAMP"));

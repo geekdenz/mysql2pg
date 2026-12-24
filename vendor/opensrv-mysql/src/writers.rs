@@ -16,7 +16,7 @@ use std::io::{self, Write};
 
 use byteorder::{LittleEndian, WriteBytesExt};
 
-use crate::myc::constants::{CapabilityFlags, StatusFlags};
+use crate::myc::constants::{CapabilityFlags, ColumnType, StatusFlags};
 use crate::myc::io::WriteMysqlExt;
 //use crate::packet::PacketWriter;
 use crate::packet_writer::PacketWriter;
@@ -41,7 +41,7 @@ pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
     mut ok_packet: OkResponse,
 ) -> io::Result<()> {
     if ok_packet.status_flags.is_empty() {
-        ok_packet.status_flags = default_status_flags();
+        ok_packet.status_flags = w.status;
     }
     w.write_u8(ok_packet.header)?; // OK packet type
     w.write_lenenc_int(ok_packet.affected_rows)?;
@@ -61,8 +61,10 @@ pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
         {
             w.write_lenenc_str(ok_packet.session_state_info.as_bytes())?;
         }
-    } else {
-        w.write_all(ok_packet.info.as_bytes())?;
+    } else if !ok_packet.info.is_empty() {
+        // The manual says the text runs to the end of the packet. Servers send its length
+        // first all the same, and PHP's mysqlnd insists on it.
+        w.write_lenenc_str(ok_packet.info.as_bytes())?;
     }
     w.end_packet().await
 }
@@ -108,12 +110,11 @@ where
     w.write_u16::<LittleEndian>(0)?; // number of warnings
     w.end_packet().await?;
 
-    let prepare_capabilities = client_capabilities & !CapabilityFlags::CLIENT_DEPRECATE_EOF;
     if pi.len() > 0 {
-        write_column_definitions_41(pi, w, prepare_capabilities, false, false).await?;
+        write_column_definitions_41(pi, w, client_capabilities, false, false).await?;
     }
     if ci.len() > 0 {
-        write_column_definitions_41(ci, w, prepare_capabilities, false, false).await?;
+        write_column_definitions_41(ci, w, client_capabilities, false, false).await?;
     }
     Ok(())
 }
@@ -132,19 +133,27 @@ where
     W: AsyncWrite + Unpin,
 {
     for c in i {
-        use crate::myc::constants::UTF8_GENERAL_CI;
         w.write_lenenc_str(b"def")?;
         w.write_lenenc_str(b"")?;
         w.write_lenenc_str(c.table.as_bytes())?;
         w.write_lenenc_str(c.table.as_bytes())?;
-        w.write_lenenc_str(c.column.as_bytes())?;
-        w.write_lenenc_str(c.column.as_bytes())?;
+        let name = c.encoded_name.as_deref().unwrap_or(c.column.as_bytes());
+        w.write_lenenc_str(name)?;
+        w.write_lenenc_str(name)?;
         w.write_lenenc_int(0xC)?;
-        w.write_u16::<LittleEndian>(UTF8_GENERAL_CI)?;
+        // Bytes, numbers and dates belong to no character set. Clients tell binary
+        // strings from text by this.
+        let binary = !matches!(
+            c.coltype,
+            ColumnType::MYSQL_TYPE_STRING
+                | ColumnType::MYSQL_TYPE_VAR_STRING
+                | ColumnType::MYSQL_TYPE_VARCHAR
+        );
+        w.write_u16::<LittleEndian>(if binary { 63 } else { w.collation })?;
         w.write_u32::<LittleEndian>(1024)?;
         w.write_u8(c.coltype as u8)?;
         w.write_u16::<LittleEndian>(c.colflags.bits())?;
-        w.write_all(&[0x00])?; // decimals
+        w.write_u8(c.decimals)?;
         w.write_all(&[0x00, 0x00])?; // unused
 
         if is_com_field_list {
@@ -156,7 +165,7 @@ where
     if force_ok_terminator {
         write_ok_packet(w, client_capabilities, OkResponse::default()).await
     } else if !client_capabilities.contains(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
-        write_eof_packet(w, default_status_flags()).await
+        write_eof_packet(w, w.status).await
     } else {
         Ok(())
     }

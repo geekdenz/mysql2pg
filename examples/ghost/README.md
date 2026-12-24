@@ -9,49 +9,19 @@ is no PostgreSQL path in the application to fall back on.
 MW_MYSQL_SERVER_VERSION=8.0.35 docker compose --profile ghost up -d --build
 ```
 
-The site would be on <http://localhost:8085>.
+The site is on <http://localhost:8085>. `./examples/ghost/smoke.sh` drops the schema,
+lets Ghost migrate from nothing, sets up a site over the admin API, publishes a post,
+restarts Ghost, and reads the rows straight out of PostgreSQL.
 
 `MW_MYSQL_SERVER_VERSION` is required: Ghost checks the server version and
 refuses to run against MariaDB, while Matomo and SilverStripe expect MariaDB.
 The reported version is therefore configurable per deployment rather than fixed.
 
-## Status: incomplete
-
-Ghost **boots, connects, and serves HTTP**, and its first tables are created. It
-does not finish migrating: `knex-migrator` cannot acquire its migration lock.
-
-The cause is a semantic difference that is not about SQL syntax at all:
-
-> On MySQL a failed statement leaves the surrounding transaction usable. On
-> PostgreSQL it aborts the transaction, and every subsequent statement fails
-> with 25P02 until the transaction is unwound.
-
-Knex depends on the MySQL behaviour. It creates `migrations_lock` **with** a
-primary key and then issues `ALTER TABLE migrations_lock ADD PRIMARY KEY`
-anyway, expecting the duplicate to fail harmlessly. On PostgreSQL that failure
-poisons the transaction it happens in, and the lock handling never recovers.
-
-Work already done towards this:
-
-- Failed statements inside a transaction run under a savepoint, so the
-  transaction survives them (`begin_repair_savepoint` in `src/executor.rs`).
-- `SET search_path` is cached and no longer re-issued per statement, and a
-  failure to apply it no longer masks the error that aborted the transaction.
-- `42P16` and the other DDL SQLSTATEs now map to the MySQL error codes clients
-  branch on, so a client can recognise "already exists" and carry on.
-
-What remains is knowing reliably when a transaction is open. The middleware
-tracks `BEGIN`/`COMMIT`/`ROLLBACK` as it sees them, but the statement that
-aborts Ghost's transaction is observed with no transaction open, so no savepoint
-is taken — the tracking and PostgreSQL's real state disagree somewhere in
-Knex's connection handling. Until that is resolved the savepoint protection has
-a hole, and this example stays red.
-
-## What it did prove
-
-The route to Ghost surfaced two gaps that were real and are fixed:
+## What it took
 
 | gap | why it mattered |
 |---|---|
 | result columns were all announced as strings | `"0"` is falsy in PHP but **truthy in JavaScript**, so a Node client read every boolean backwards. Numeric columns are now announced as numbers |
 | the server version was a hardcoded MariaDB string | applications gate features on it, and they do not agree on what they want |
+| a failed statement aborts a PostgreSQL transaction, but not a MySQL one | Knex creates its lock table with a primary key and then adds the key again, expecting a harmless failure. Statements inside a transaction run under a savepoint |
+| dates, decimals and JSON arrived as strings | `mysql2` returns objects for them, according to the announced column type |

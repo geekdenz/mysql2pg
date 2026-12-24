@@ -30,20 +30,20 @@ Supported inside `CREATE TABLE`:
 - foreign keys
 - check constraints
 
+Also supported: `KEY` / `INDEX` definitions, `CREATE TABLE ... LIKE` and `... AS SELECT`,
+and `ON UPDATE CURRENT_TIMESTAMP`.
+
 Current behavioral compromises:
 
 - unsigned MySQL types widen to PostgreSQL signed types where needed
 - extra range `CHECK` constraints preserve unsigned bounds where practical
 - `ENUM` becomes `TEXT` plus a `CHECK`
 - `JSON` becomes `JSONB`
-- `ON UPDATE CURRENT_TIMESTAMP` is not emulated with a trigger yet
+- index names carry the table's name in PostgreSQL, where they are unique per schema;
+  metadata statements show the declared one
+- like in MySQL, DDL commits the open transaction
 
-Explicitly rejected today:
-
-- MySQL inline `KEY` / `INDEX` definitions in `CREATE TABLE`
-- `FULLTEXT`
-- `SPATIAL`
-- more complex table variants such as `CREATE TABLE ... LIKE`, `... AS SELECT`, or engine-specific features
+Explicitly rejected today: `SPATIAL` indexes and engine-specific features.
 
 ### Metadata statements
 
@@ -109,7 +109,7 @@ schema or table name, with the single documented exception below.
 
 ### Proofs
 
-Two applications are carried end to end, plus a synthetic suite:
+Several applications are carried end to end, plus a synthetic suite:
 
 | proof | what it covers |
 |---|---|
@@ -118,7 +118,8 @@ Two applications are carried end to end, plus a synthetic suite:
 | `examples/silverstripe/` | SilverStripe CMS on its MariaDB driver over **both PDO and mysqli**, on **both the 4.13 and 5.x lines**; `smoke.sh` builds the schema, drives the ORM, then reads the rows back with `psql` |
 | `examples/silverstripe/mysqli-probe.php` | raw mysqli against the middleware — text and binary protocol, `bind_result`, `store_result`, prepared `SHOW` |
 | `examples/bookstack/` | BookStack (Laravel/Eloquent, MySQL-only upstream): all 104 migrations, then the query builder through write/read/aggregate/join/subquery |
-| `examples/ghost/` | Ghost (Node/Knex/mysql2) — **incomplete**: boots and serves, but migration locking hits PostgreSQL's transaction-abort semantics. See its README |
+| `examples/ghost/` | Ghost 5 (Node/Knex/mysql2, MySQL 8 only upstream): all migrations, setup and publishing over the admin API, and a restart |
+| `examples/wordpress/` | WordPress 6 (hand-written MySQL over mysqli): installation, content through WP-CLI, front page, REST API and admin over HTTP |
 
 SilverStripe is a deliberately different shape from Matomo: a different ORM, a
 different quoting convention (`ANSI_QUOTES`), and heavy schema introspection.
@@ -134,10 +135,9 @@ boolean column got the string `"0"`, which is truthy in JavaScript, and read
 every such value backwards. Numeric columns are therefore announced with a
 numeric type and written as numbers.
 
-Temporal, decimal and binary columns are still announced as strings. They are
-carried as text, and the protocol writer requires a value whose Rust type
-matches the declared one, so announcing `DATETIME` without also encoding a date
-fails the connection. Numbers are the case that changes client behaviour.
+Dates, decimals, binary strings and JSON are announced as what they are, too. A client
+that maps them to its own types, as `mysql2` and PyMySQL do, therefore returns a date
+object or a decimal rather than a string.
 
 ### The reported server version
 
@@ -171,13 +171,9 @@ they declared. `integer` is reported as `int(11)`, `character varying(n)` as
 `varchar(n)`, `numeric(p,s)` as `decimal(p,s)`, `timestamp` as `datetime`, and
 defaults are stripped of their PostgreSQL casts (`'0'::smallint` becomes `0`).
 
-This is a reconstruction, not a recording, so it cannot be exact where several
-MySQL types collapse onto one PostgreSQL type: `enum(...)` comes back as
-`mediumtext`, `tinyint(1) unsigned` as `smallint(6)`, and character set and
-collation clauses are lost. Applications that reconcile their schema on every
-startup may therefore keep trying to `ALTER` those columns. Recording the
-declared type (for example in a column comment) and replaying it would close
-this; see the limitation section in `examples/silverstripe/README.md`.
+Where several MySQL types collapse onto one PostgreSQL type, the declared type is
+recorded in a column comment (`mysql2pg:{...}`) and reported from there. Tables that were
+created before that, or directly in PostgreSQL, fall back to the reconstruction.
 
 ### Transactions
 
@@ -268,7 +264,7 @@ docker compose up -d --build
 
 ## Verification workflow
 
-The repository fixture [compatibility-suite.sql](/home/denz/projects/denz/mysql2pg-middleware/compatibility-suite.sql) is intended for end-to-end checks against the running middleware.
+The repository fixture [compatibility-suite.sql](../compatibility-suite.sql) is intended for end-to-end checks against the running middleware.
 
 Typical local workflow:
 
@@ -277,11 +273,3 @@ docker compose up --build -d
 mariadb -h 127.0.0.1 -P 3306 -u anyuser < compatibility-suite.sql
 mariadb -h 127.0.0.1 -P 3306 -u anyuser -e "show full tables; desc qa_order_items; show create view qa_customer_totals;"
 ```
-
-## Next obvious gaps
-
-- `SHOW INDEX` / `SHOW KEYS`
-- `SHOW TRIGGERS`
-- `SHOW PROCEDURE STATUS`
-- broader `ALTER TABLE`
-- prepared statement parameter support
