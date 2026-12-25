@@ -14,6 +14,6 @@ IFNULL(note, 'missing') AS note
 FROM mtr_json_items
 ORDER BY id;
 id	color	note
-1	red	shirt
-2	blue	missing
+1	"red"	shirt
+2	"blue"	missing
 DROP TABLE mtr_json_items;

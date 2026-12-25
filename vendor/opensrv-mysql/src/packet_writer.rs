@@ -25,6 +25,10 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 ///    so that trivial async writes could be avoided
 /// - behaves like a async writer, while writing data to the output stream
 pub struct PacketWriter<W> {
+    /// The session's status, as last reported by the backend.
+    pub(crate) status: crate::StatusFlags,
+    /// The collation to announce for text.
+    pub(crate) collation: u16,
     packet_builder: PacketBuilder,
     output_stream: W,
 }
@@ -44,6 +48,8 @@ impl<W> PacketWriter<W> {
     pub fn new(output_stream: W) -> Self {
         Self {
             packet_builder: PacketBuilder::new(),
+            status: crate::writers::default_status_flags(),
+            collation: crate::myc::constants::UTF8_GENERAL_CI,
             output_stream,
         }
     }
@@ -59,18 +65,11 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
         let builder = &mut self.packet_builder;
         if !builder.is_empty() {
             let raw_packet = builder.take_buffer();
-            let first_byte = raw_packet.first().copied();
 
             // split the rww buffer at the boundary of size U24_MAX
             let chunks = raw_packet.chunks(U24_MAX);
             let mut header = [0; PACKET_HEADER_SIZE];
             for chunk in chunks {
-                eprintln!(
-                    "mysql packet write seq={} len={} first_byte={:?}",
-                    builder.seq(),
-                    chunk.len(),
-                    first_byte
-                );
                 // prepare the header
                 LittleEndian::write_u24(&mut header, chunk.len() as u32);
                 header[3] = builder.seq();

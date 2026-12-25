@@ -68,6 +68,10 @@ pub struct Column {
     ///
     /// Note that this is *technically* the column's alias.
     pub column: String,
+    /// The name in the client's character set, if that is not UTF-8.
+    pub encoded_name: Option<Vec<u8>>,
+    /// Digits after the decimal point.
+    pub decimals: u8,
     /// This column's type>
     pub coltype: ColumnType,
     /// Any flags associated with this column.
@@ -204,6 +208,44 @@ pub trait AsyncMysqlShim<W: Send> {
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error>;
 
+    /// Called for immediate queries before assuming the payload is UTF-8.
+    ///
+    /// MySQL permits binary data in string literals. Backends that need to
+    /// preserve those bytes can override this method; text-only backends keep
+    /// the existing UTF-8 behavior through the default implementation.
+    async fn on_query_bytes<'a>(
+        &'a mut self,
+        query: &'a [u8],
+        results: QueryResultWriter<'a, W>,
+    ) -> Result<(), Self::Error> {
+        let query = ::std::str::from_utf8(query)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.on_query(query, results).await
+    }
+
+    /// Called once a client has connected, with what it is capable of.
+    fn on_capabilities(&mut self, _capabilities: CapabilityFlags) {}
+
+    /// Called with the collation the client names when it connects.
+    fn on_collation(&mut self, _collation: u16) {}
+
+    /// The text of a statement to prepare, from the client's character set.
+    fn decode_statement(&self, sql: &[u8]) -> Result<String, String> {
+        ::std::str::from_utf8(sql).map(str::to_string).map_err(|e| e.to_string())
+    }
+
+    /// Called when a client, usually a connection pool, asks for its session to be as
+    /// new. `database` is given if it also names the database to start in.
+    async fn on_reset_connection<'a>(
+        &'a mut self,
+        _database: Option<&'a str>,
+    ) -> Result<OkResponse, Self::Error>
+    where
+        W: 'async_trait,
+    {
+        Ok(OkResponse::default())
+    }
+
     /// Called when client switches database.
     async fn on_init<'a>(
         &'a mut self,
@@ -318,6 +360,9 @@ where
             | CapabilityFlags::CLIENT_PLUGIN_AUTH
             | CapabilityFlags::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
             | CapabilityFlags::CLIENT_CONNECT_WITH_DB
+            | CapabilityFlags::CLIENT_TRANSACTIONS
+            | CapabilityFlags::CLIENT_MULTI_STATEMENTS
+            | CapabilityFlags::CLIENT_MULTI_RESULTS
             | CapabilityFlags::CLIENT_DEPRECATE_EOF;
 
         #[cfg(feature = "tls")]
@@ -474,6 +519,8 @@ where
             }
 
             self.client_capabilities = handshake.capabilities;
+            self.shim.on_capabilities(handshake.capabilities);
+            self.shim.on_collation(handshake.collation);
             let mut auth_response = handshake.auth_response.clone();
             if let Some(username) = &handshake.username {
                 let auth_plugin_expect = self.shim.auth_plugin_for_username(username).await;
@@ -568,13 +615,6 @@ where
 
         let mut stmts: HashMap<u32, _> = HashMap::new();
         while let Some((seq, packet)) = self.reader.next_async().await? {
-            eprintln!(
-                "mysql packet read seq={} len={} first_byte={:?} payload={:02x?}",
-                seq,
-                packet.len(),
-                packet.first().copied(),
-                packet.as_ref()
-            );
             if packet.is_empty() {
                 continue;
             }
@@ -596,6 +636,8 @@ where
                                 let cols = &[Column {
                                     table: String::new(),
                                     column: String::from_utf8_lossy(var_with_at).to_string(),
+                                    encoded_name: None,
+                                    decimals: 0,
                                     coltype: myc::constants::ColumnType::MYSQL_TYPE_LONG,
                                     colflags: myc::constants::ColumnFlags::UNSIGNED_FLAG,
                                 }];
@@ -607,14 +649,7 @@ where
                                         w.finish().await?;
                                     }
                                     _ => {
-                                        self.shim
-                                            .on_query(
-                                                ::std::str::from_utf8(q).map_err(|e| {
-                                                    io::Error::new(io::ErrorKind::InvalidData, e)
-                                                })?,
-                                                w,
-                                            )
-                                            .await?;
+                                        self.shim.on_query_bytes(q, w).await?;
                                     }
                                 }
                             } else if !self.process_use_statement_on_query
@@ -634,31 +669,28 @@ where
                                     false,
                                     self.client_capabilities,
                                 );
-                                self.shim
-                                    .on_query(
-                                        ::std::str::from_utf8(q).map_err(|e| {
-                                            io::Error::new(io::ErrorKind::InvalidData, e)
-                                        })?,
-                                        w,
-                                    )
-                                    .await?;
+                                self.shim.on_query_bytes(q, w).await?;
                             }
                         }
                         Command::Prepare(q) => {
-                            let w = StatementMetaWriter {
-                                writer: &mut self.writer,
-                                stmts: &mut stmts,
-                                client_capabilities: self.client_capabilities,
-                            };
-
-                            self.shim
-                                .on_prepare(
-                                    ::std::str::from_utf8(q).map_err(|e| {
-                                        io::Error::new(io::ErrorKind::InvalidData, e)
-                                    })?,
-                                    w,
-                                )
-                                .await?;
+                            match self.shim.decode_statement(q) {
+                                Ok(q) => {
+                                    let w = StatementMetaWriter {
+                                        writer: &mut self.writer,
+                                        stmts: &mut stmts,
+                                        client_capabilities: self.client_capabilities,
+                                    };
+                                    self.shim.on_prepare(&q, w).await?;
+                                }
+                                Err(message) => {
+                                    writers::write_err(
+                                        ErrorKind::ER_PARSE_ERROR,
+                                        message.as_bytes(),
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                            }
                         }
                         Command::Execute { stmt, params } => {
                             let state = stmts.get_mut(&stmt).ok_or_else(|| {
@@ -746,6 +778,33 @@ where
                                     w,
                                 )
                                 .await?;
+                        }
+                        Command::ResetConnection | Command::ChangeUser(_) => {
+                            stmts.clear();
+                            let (database, collation) = match cmd.1 {
+                                Command::ChangeUser(request) => commands::parse_change_user(request),
+                                _ => (None, None),
+                            };
+                            let ok_packet = self.shim.on_reset_connection(database).await?;
+                            self.writer.status = ok_packet.status_flags;
+                            if let Some(collation) = collation {
+                                self.shim.on_collation(collation);
+                            }
+                            writers::write_ok_packet(
+                                &mut self.writer,
+                                self.client_capabilities,
+                                ok_packet,
+                            )
+                            .await?;
+                        }
+                        Command::SetOption(option) => {
+                            // 0 is MYSQL_OPTION_MULTI_STATEMENTS_ON.
+                            self.client_capabilities
+                                .set(CapabilityFlags::CLIENT_MULTI_STATEMENTS, option == 0);
+                            self.shim.on_capabilities(self.client_capabilities);
+                            let status = self.writer.status;
+                            writers::write_eof_packet(&mut self.writer, status)
+                            .await?;
                         }
                         Command::Ping => {
                             writers::write_ok_packet(

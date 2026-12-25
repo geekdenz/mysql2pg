@@ -4,7 +4,10 @@ services:
       context: .
       dockerfile: Dockerfile
     env_file:
-      - .env
+      # Optional: every variable below has a default, so a fresh clone and CI
+      # work without a .env file. Local overrides are picked up when present.
+      - path: .env
+        required: false
     environment:
       MW_SERVER_BIND_ADDR: ${MW_SERVER_BIND_ADDR:-0.0.0.0:8080}
       MW_MYSQL_BIND_ADDR: ${MW_MYSQL_BIND_ADDR:-0.0.0.0:3306}
@@ -16,6 +19,9 @@ services:
       MW_TRANSLATOR_REWRITE_MYSQL_FUNCTIONS: ${MW_TRANSLATOR_REWRITE_MYSQL_FUNCTIONS:-true}
       MW_TRANSLATOR_REWRITE_JSON_OPERATORS: ${MW_TRANSLATOR_REWRITE_JSON_OPERATORS:-true}
       MW_TRANSLATOR_STRIP_MYSQL_TABLE_OPTIONS: ${MW_TRANSLATOR_STRIP_MYSQL_TABLE_OPTIONS:-true}
+      # Applications gate features on the reported server version. Empty means
+      # the built-in MariaDB identity; Ghost needs a MySQL 8 one.
+      MW_MYSQL_SERVER_VERSION: ${MW_MYSQL_SERVER_VERSION:-}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "${MIDDLEWARE_PORT:-8080}:8080"
@@ -42,10 +48,11 @@ services:
       - postgres_data:/var/lib/postgresql/data
 
   matomo:
-    image: matomo:${MATOMO_IMAGE_TAG:-5.10.0-apache}
+    image: matomo:${MATOMO_IMAGE_TAG:-5.10.1-apache}
     profiles: ["matomo"]
     environment:
       PHP_MEMORY_LIMIT: ${MATOMO_PHP_MEMORY_LIMIT:-512M}
+      MATOMO_ARCHIVE_URL: ${MATOMO_ARCHIVE_URL:-http://matomo}
     ports:
       - "${MATOMO_PORT:-8081}:80"
     depends_on:
@@ -54,7 +61,193 @@ services:
     volumes:
       - matomo_data:/var/www/html
 
+  matomo-archive:
+    image: matomo:${MATOMO_IMAGE_TAG:-5.10.1-apache}
+    profiles: ["matomo-archive"]
+    environment:
+      PHP_MEMORY_LIMIT: ${MATOMO_PHP_MEMORY_LIMIT:-512M}
+      MATOMO_ARCHIVE_URL: ${MATOMO_ARCHIVE_URL:-http://matomo}
+    depends_on:
+      matomo:
+        condition: service_started
+    volumes:
+      - matomo_data:/var/www/html
+    command: ["sh", "-lc", "while true; do php /var/www/html/console core:archive --url=$${MATOMO_ARCHIVE_URL}; sleep 300; done"]
+
+  # SilverStripe CMS, configured with its stock MariaDB/PDO driver, pointed at
+  # the middleware. Nothing in the container knows PostgreSQL exists.
+  silverstripe:
+    build:
+      context: examples/silverstripe
+      dockerfile: Dockerfile
+      args:
+        PHP_VERSION: ${SILVERSTRIPE_PHP_VERSION:-8.1}
+        SILVERSTRIPE_VERSION: ${SILVERSTRIPE_VERSION:-^4.13}
+        # Test fixture only; see the Dockerfile.
+        BLOCK_INSECURE_PACKAGES: "0"
+    profiles: ["silverstripe"]
+    environment:
+      SS_DATABASE_CLASS: ${SS_DATABASE_CLASS:-MySQLPDODatabase}
+      SS_DATABASE_SERVER: ${SS_DATABASE_SERVER:-middleware}
+      SS_DATABASE_PORT: ${SS_DATABASE_PORT:-3306}
+      SS_DATABASE_NAME: ${SS_DATABASE_NAME:-silverstripe}
+      SS_DATABASE_USERNAME: ${SS_DATABASE_USERNAME:-anyuser}
+      SS_DATABASE_PASSWORD: ${SS_DATABASE_PASSWORD:-matomo}
+      SS_ENVIRONMENT_TYPE: ${SS_ENVIRONMENT_TYPE:-dev}
+      SS_DEFAULT_ADMIN_USERNAME: ${SS_DEFAULT_ADMIN_USERNAME:-admin}
+      SS_DEFAULT_ADMIN_PASSWORD: ${SS_DEFAULT_ADMIN_PASSWORD:-password}
+    ports:
+      - "${SILVERSTRIPE_PORT:-8082}:80"
+    depends_on:
+      middleware:
+        condition: service_started
+    volumes:
+      - silverstripe_assets:/var/www/html/public/assets
+
+  # The current SilverStripe line, which supports mysqli only. Same Dockerfile,
+  # different build arguments, so the example is not pinned to one release.
+  silverstripe5:
+    build:
+      context: examples/silverstripe
+      dockerfile: Dockerfile
+      args:
+        PHP_VERSION: ${SILVERSTRIPE5_PHP_VERSION:-8.3}
+        SILVERSTRIPE_VERSION: ${SILVERSTRIPE5_VERSION:-^5.4}
+        # Test fixture only; see the Dockerfile.
+        BLOCK_INSECURE_PACKAGES: "0"
+    profiles: ["silverstripe5"]
+    environment:
+      SS_DATABASE_CLASS: MySQLDatabase
+      SS_DATABASE_SERVER: ${SS_DATABASE_SERVER:-middleware}
+      SS_DATABASE_PORT: ${SS_DATABASE_PORT:-3306}
+      SS_DATABASE_NAME: ${SS5_DATABASE_NAME:-silverstripe5}
+      SS_DATABASE_USERNAME: ${SS_DATABASE_USERNAME:-anyuser}
+      SS_DATABASE_PASSWORD: ${SS_DATABASE_PASSWORD:-matomo}
+      SS_ENVIRONMENT_TYPE: ${SS_ENVIRONMENT_TYPE:-dev}
+      SS_DEFAULT_ADMIN_USERNAME: ${SS_DEFAULT_ADMIN_USERNAME:-admin}
+      SS_DEFAULT_ADMIN_PASSWORD: ${SS_DEFAULT_ADMIN_PASSWORD:-password}
+    ports:
+      - "${SILVERSTRIPE5_PORT:-8083}:80"
+    depends_on:
+      middleware:
+        condition: service_started
+    volumes:
+      - silverstripe5_assets:/var/www/html/public/assets
+
+  # BookStack (Laravel/Eloquent). MySQL/MariaDB only upstream, so there is no
+  # PostgreSQL code path in the application to fall back on.
+  bookstack:
+    build:
+      context: examples/bookstack
+      dockerfile: Dockerfile
+      args:
+        PHP_VERSION: ${BOOKSTACK_PHP_VERSION:-8.3}
+        BOOKSTACK_VERSION: ${BOOKSTACK_VERSION:-release}
+    profiles: ["bookstack"]
+    environment:
+      DB_CONNECTION: mysql
+      DB_HOST: ${BOOKSTACK_DB_HOST:-middleware}
+      DB_PORT: ${BOOKSTACK_DB_PORT:-3306}
+      DB_DATABASE: ${BOOKSTACK_DB_NAME:-bookstack}
+      DB_USERNAME: ${BOOKSTACK_DB_USER:-anyuser}
+      DB_PASSWORD: ${BOOKSTACK_DB_PASS:-matomo}
+      APP_URL: ${BOOKSTACK_APP_URL:-http://localhost:8084}
+      APP_ENV: production
+      APP_DEBUG: "true"
+      CACHE_DRIVER: file
+      SESSION_DRIVER: file
+      QUEUE_CONNECTION: sync
+    ports:
+      - "${BOOKSTACK_PORT:-8084}:80"
+    depends_on:
+      middleware:
+        condition: service_started
+
+  # Ghost provisions its own schema; the middleware maps a MySQL database onto a
+  # PostgreSQL schema, so it has to exist before Ghost connects.
+  ghost-init:
+    image: postgres:17
+    profiles: ["ghost"]
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    entrypoint:
+      - sh
+      - -c
+      - psql -h postgres -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-app}
+        -c "CREATE SCHEMA IF NOT EXISTS ${GHOST_DB_NAME:-ghost}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Ghost (Node/Knex, mysql2 driver). MySQL-only upstream - it dropped support
+  # for every other database - and a non-PHP client, so it exercises a different
+  # implementation of the wire protocol.
+  ghost:
+    image: ghost:${GHOST_VERSION:-5-alpine}
+    profiles: ["ghost"]
+    environment:
+      NODE_ENV: production
+      url: ${GHOST_URL:-http://localhost:8085}
+      database__client: mysql
+      database__connection__host: ${GHOST_DB_HOST:-middleware}
+      database__connection__port: ${GHOST_DB_PORT:-3306}
+      database__connection__user: ${GHOST_DB_USER:-anyuser}
+      database__connection__password: ${GHOST_DB_PASS:-matomo}
+      database__connection__database: ${GHOST_DB_NAME:-ghost}
+      # A login from a new device waits for a code sent by mail, and there is no mail.
+      security__staffDeviceVerification: "false"
+    ports:
+      - "${GHOST_PORT:-8085}:2368"
+    depends_on:
+      middleware:
+        condition: service_started
+      ghost-init:
+        condition: service_completed_successfully
+    volumes:
+      - ghost_content:/var/lib/ghost/content
+
+  # WordPress with its stock mysqli driver, and WP-CLI to operate it.
+  wordpress:
+    image: wordpress:${WORDPRESS_VERSION:-6-apache}
+    profiles: ["wordpress"]
+    environment: &wordpress_environment
+      WORDPRESS_DB_HOST: ${WORDPRESS_DB_HOST:-middleware:3306}
+      WORDPRESS_DB_USER: ${WORDPRESS_DB_USER:-anyuser}
+      WORDPRESS_DB_PASSWORD: ${WORDPRESS_DB_PASS:-matomo}
+      WORDPRESS_DB_NAME: ${WORDPRESS_DB_NAME:-wordpress}
+      WORDPRESS_DEBUG: "1"
+      # Errors go to the container's log, where the smoke test looks for them.
+      WORDPRESS_CONFIG_EXTRA: |
+        define('WP_DEBUG_DISPLAY', false);
+        define('WP_DEBUG_LOG', '/dev/stderr');
+        define('DISABLE_WP_CRON', true);
+        define('AUTOMATIC_UPDATER_DISABLED', true);
+    ports:
+      - "${WORDPRESS_PORT:-8086}:80"
+    depends_on:
+      middleware:
+        condition: service_started
+    volumes:
+      - wordpress_files:/var/www/html
+
+  wordpress-cli:
+    image: wordpress:${WORDPRESS_CLI_VERSION:-cli}
+    profiles: ["wordpress-cli"]
+    user: "33:33"
+    environment:
+      <<: *wordpress_environment
+      WP_CLI_CACHE_DIR: /tmp/wp-cli
+    depends_on:
+      middleware:
+        condition: service_started
+    volumes:
+      - wordpress_files:/var/www/html
+
 volumes:
   postgres_data:
+  wordpress_files:
+  silverstripe_assets:
+  silverstripe5_assets:
+  ghost_content:
   matomo_data:
     name: ${MATOMO_DATA_VOLUME:-mysql2pg-middleware_matomo_manual_install_data}

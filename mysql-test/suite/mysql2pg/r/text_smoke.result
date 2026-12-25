@@ -13,9 +13,9 @@ SELECT id, customer_name, total, is_paid
 FROM mtr_text_orders
 ORDER BY id;
 id	customer_name	total	is_paid
-1	Ada	12.50	t
-2	Linus	20.00	f
-3	Grace		t
+1	Ada	12.50	1
+2	Linus	20.00	0
+3	Grace	NULL	1
 SELECT COUNT(*) AS paid_count
 FROM mtr_text_orders
 WHERE is_paid = TRUE;

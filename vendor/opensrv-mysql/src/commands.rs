@@ -181,6 +181,9 @@ pub enum Command<'a> {
         data: &'a [u8],
     },
     Ping,
+    ResetConnection,
+    ChangeUser(&'a [u8]),
+    SetOption(u16),
     Quit,
 }
 
@@ -246,5 +249,40 @@ pub fn parse(i: &[u8]) -> nom::IResult<&[u8], Command<'_>> {
         ),
         map(tag(&[CommandByte::COM_QUIT as u8]), |_| Command::Quit),
         map(tag(&[CommandByte::COM_PING as u8]), |_| Command::Ping),
+        map(tag(&[CommandByte::COM_RESET_CONNECTION as u8]), |_| {
+            Command::ResetConnection
+        }),
+        map(
+            preceded(tag(&[CommandByte::COM_CHANGE_USER as u8]), rest),
+            Command::ChangeUser,
+        ),
+        map(
+            preceded(
+                tag(&[CommandByte::COM_SET_OPTION as u8]),
+                nom::number::complete::le_u16,
+            ),
+            Command::SetOption,
+        ),
     ))(i)
+}
+
+/// The database and collation a COM_CHANGE_USER asks for: they follow the NUL terminated
+/// user name and the authentication data, which has its length in front.
+pub(crate) fn parse_change_user(request: &[u8]) -> (Option<&str>, Option<u16>) {
+    let database = change_user_database(request);
+    let collation = || {
+        let user = request.iter().position(|b| *b == 0)?;
+        let rest = request.get(user + 2 + usize::from(*request.get(user + 1)?)..)?;
+        let end = rest.iter().position(|b| *b == 0)?;
+        Some(u16::from_le_bytes([*rest.get(end + 1)?, *rest.get(end + 2)?]))
+    };
+    (database, collation())
+}
+
+fn change_user_database(request: &[u8]) -> Option<&str> {
+    let user = request.iter().position(|b| *b == 0)?;
+    let auth_len = usize::from(*request.get(user + 1)?);
+    let rest = request.get(user + 2 + auth_len..)?;
+    let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+    std::str::from_utf8(&rest[..end]).ok().filter(|db| !db.is_empty())
 }

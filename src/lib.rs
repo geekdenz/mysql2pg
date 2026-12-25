@@ -1,7 +1,16 @@
+pub mod charset;
+pub mod literals;
+pub mod messages;
 pub mod config;
+pub mod ddl;
 pub mod error;
 pub mod executor;
 pub mod mysql_server;
 pub mod parser;
+pub mod repair;
+pub mod semantics;
 pub mod server;
+pub mod session;
+pub mod show;
+pub mod syntax;
 pub mod translator;

@@ -402,9 +402,69 @@ impl ToMysqlValue for [u8] {
             | ColumnType::MYSQL_TYPE_NEWDECIMAL
             | ColumnType::MYSQL_TYPE_GEOMETRY
             | ColumnType::MYSQL_TYPE_JSON => w.write_lenenc_str(self).map(|_| ()),
+            ColumnType::MYSQL_TYPE_DATE
+            | ColumnType::MYSQL_TYPE_DATETIME
+            | ColumnType::MYSQL_TYPE_TIMESTAMP => match parse_datetime(self) {
+                Some(parts) => w.write_all(&parts),
+                None => Err(bad(self, c)),
+            },
+            ColumnType::MYSQL_TYPE_TIME => match parse_time(self) {
+                Some(parts) => w.write_all(&parts),
+                None => Err(bad(self, c)),
+            },
             _ => Err(bad(self, c)),
         }
     }
+}
+
+/// Splits `12:30:05.25` or `2020-01-02` into its numbers, the fraction as microseconds.
+fn numbers(text: &str, separator: char) -> Option<Vec<u32>> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let mut parts = whole
+        .split(separator)
+        .map(|part| part.parse().ok())
+        .collect::<Option<Vec<u32>>>()?;
+    parts.push(format!("{:0<6.6}", fraction).parse().ok()?);
+    (parts.len() == 4).then_some(parts)
+}
+
+/// `2020-01-02[ 03:04:05[.6]]`, with its length in front, as the binary protocol has it.
+fn parse_datetime(text: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(text).ok()?;
+    let (date, time) = text.split_once(' ').unwrap_or((text, "0:0:0"));
+    let (date, time) = (numbers(date, '-')?, numbers(time, ':')?);
+    let mut out = vec![0];
+    out.extend_from_slice(&u16::try_from(date[0]).ok()?.to_le_bytes());
+    out.extend([date[1] as u8, date[2] as u8, time[0] as u8, time[1] as u8, time[2] as u8]);
+    out.extend_from_slice(&time[3].to_le_bytes());
+    // Trailing parts that are zero are left out.
+    let len = match () {
+        _ if time[3] != 0 => 11,
+        _ if time[..3] != [0, 0, 0] => 7,
+        _ if date[..3] != [0, 0, 0] => 4,
+        _ => 0,
+    };
+    out[0] = len;
+    out.truncate(usize::from(len) + 1);
+    Some(out)
+}
+
+/// `[-]120:30:05[.6]`, likewise.
+fn parse_time(text: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(text).ok()?;
+    let time = numbers(text.trim_start_matches('-'), ':')?;
+    let mut out = vec![0, u8::from(text.starts_with('-'))];
+    out.extend_from_slice(&(time[0] / 24).to_le_bytes());
+    out.extend([(time[0] % 24) as u8, time[1] as u8, time[2] as u8]);
+    out.extend_from_slice(&time[3].to_le_bytes());
+    let len = match () {
+        _ if time[3] != 0 => 12,
+        _ if time[..3] != [0, 0, 0] => 8,
+        _ => 0,
+    };
+    out[0] = len;
+    out.truncate(usize::from(len) + 1);
+    Some(out)
 }
 
 impl ToMysqlValue for Vec<u8> {

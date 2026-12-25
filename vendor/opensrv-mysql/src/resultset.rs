@@ -138,15 +138,32 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
         }
     }
 
+    /// The session's status, reported along with rows.
+    pub fn set_status(&mut self, status: StatusFlags) {
+        self.writer.status = status;
+    }
+
+    /// The character set results are in, as the id of one of its collations.
+    pub fn set_charset(&mut self, collation: u16) {
+        self.writer.collation = collation;
+    }
+
     async fn finalize(&mut self, more_exists: bool) -> io::Result<()> {
-        let mut status = StatusFlags::empty();
-        status.set(StatusFlags::SERVER_STATUS_AUTOCOMMIT, true);
+        let mut status = self.writer.status;
         if more_exists {
             status.set(StatusFlags::SERVER_MORE_RESULTS_EXISTS, true);
         }
         match self.last_end.take() {
             None => Ok(()),
-            Some(Finalizer::Ok(ok_packet)) => {
+            Some(Finalizer::Ok(mut ok_packet)) => {
+                if more_exists {
+                    if ok_packet.status_flags.is_empty() {
+                        ok_packet.status_flags = status;
+                    }
+                    ok_packet
+                        .status_flags
+                        .insert(StatusFlags::SERVER_MORE_RESULTS_EXISTS);
+                }
                 writers::write_ok_packet(self.writer, self.client_capabilities, ok_packet).await
             }
             Some(Finalizer::Eof) => writers::write_eof_packet(self.writer, status).await,
@@ -158,7 +175,7 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     /// Note that if no columns are emitted, any written rows are ignored.
     ///
     /// See [`RowWriter`](struct.RowWriter.html).
-    pub async fn start(mut self, columns: &'a [Column]) -> io::Result<RowWriter<'a, W>> {
+    pub async fn start(mut self, columns: &[Column]) -> io::Result<RowWriter<'a, W>> {
         self.finalize(true).await?;
         RowWriter::new(self, columns).await
     }
@@ -216,7 +233,7 @@ pub struct RowWriter<'a, W: AsyncWrite + Unpin> {
     result: Option<QueryResultWriter<'a, W>>,
     bitmap_len: usize,
     data: Vec<u8>,
-    columns: &'a [Column],
+    columns: Vec<Column>,
 
     // next column to write for the current row
     // NOTE: (ab)used to track number of *rows* for a zero-column resultset
@@ -230,14 +247,14 @@ where
 {
     async fn new(
         result: QueryResultWriter<'a, W>,
-        columns: &'a [Column],
+        columns: &[Column],
     ) -> io::Result<RowWriter<'a, W>> {
         let bitmap_len = (columns.len() + 7 + 2) / 8;
         let client_capabilities = result.client_capabilities;
         let mut rw = RowWriter {
             client_capabilities,
             result: Some(result),
-            columns,
+            columns: columns.to_vec(),
             bitmap_len,
             data: Vec::new(),
 
@@ -253,7 +270,7 @@ where
     async fn start(&mut self) -> io::Result<()> {
         if !self.columns.is_empty() {
             writers::column_definitions(
-                self.columns,
+                &self.columns,
                 self.result.as_mut().unwrap().writer,
                 self.client_capabilities,
                 false,
@@ -387,16 +404,14 @@ impl<'a, W: AsyncWrite + Unpin + 'a> RowWriter<'a, W> {
                     ..Default::default()
                 };
                 self.result.as_mut().unwrap().last_end = Some(Finalizer::Ok(resp));
-            } else if self.result.as_ref().unwrap().is_bin {
-                // Binary protocol row packets and OK packets both start with 0x00.
-                // mysqlnd expects EOF-style termination here so the end-of-result
-                // marker cannot be confused with another row packet.
-                self.result.as_mut().unwrap().last_end = Some(Finalizer::Eof);
             } else if self
                 .client_capabilities
                 .contains(CapabilityFlags::CLIENT_DEPRECATE_EOF)
             {
+                // An OK packet, but with the header of an EOF packet: 0x00 would make it
+                // another row, whose first column is empty.
                 let resp = OkResponse {
+                    header: 0xfe,
                     info: extra_info.to_string(),
                     ..Default::default()
                 };

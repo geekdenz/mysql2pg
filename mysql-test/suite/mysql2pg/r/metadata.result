@@ -14,19 +14,24 @@ SELECT customer_name, SUM(amount) AS total_amount
 FROM mtr_order_items
 GROUP BY customer_name;
 SHOW FULL TABLES LIKE 'mtr\\_%';
-Tables_in_current_schema	Table_type
+Tables_in_app	Table_type
 mtr_customer_totals	VIEW
 mtr_order_items	BASE TABLE
 DESC mtr_order_items;
 Field	Type	Null	Key	Default	Extra
-id	integer	NO	PRI		auto_increment
-customer_name	character varying(32)	NO			
-amount	numeric(10,2)	NO			
+id	int(11)	NO	PRI	NULL	auto_increment
+customer_name	varchar(32)	NO		NULL	
+amount	decimal(10,2)	NO		NULL	
 SHOW CREATE VIEW mtr_customer_totals;
-View	Create View
-mtr_customer_totals	CREATE VIEW mtr_customer_totals AS  SELECT customer_name,
+View	Create View	character_set_client	collation_connection
+mtr_customer_totals	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `mtr_customer_totals` AS SELECT customer_name,
     sum(amount) AS total_amount
    FROM mtr_order_items
-  GROUP BY customer_name;
+  GROUP BY customer_name	utf8mb4	utf8mb4_general_ci
 DROP VIEW mtr_customer_totals;
 DROP TABLE mtr_order_items;
+SET NAMES latin1 COLLATE latin1_bin;
+SHOW VARIABLES LIKE 'collation_connection';
+Variable_name	Value
+collation_connection	latin1_bin
+SET NAMES utf8mb4;
