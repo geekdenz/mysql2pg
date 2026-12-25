@@ -729,7 +729,13 @@ fn ranking_query_inner_order_by(sql: &str) -> Option<String> {
     let re = ORDER_RE.get_or_init(|| {
         Regex::new(r"(?is)ORDER\s+BY\s+(.+?)\s*\)\s*actualQuery").expect("valid ranking order-by regex")
     });
-    let caps = re.captures(sql)?;
+    let Some(caps) = re.captures(sql) else {
+        // Matomo's custom dimensions rank an unsorted query. MySQL then counts the rows
+        // in whatever order they come, so any order will do.
+        static UNSORTED_RE: OnceLock<Regex> = OnceLock::new();
+        let unsorted = UNSORTED_RE.get_or_init(|| Regex::new(r"(?i)\)\s*actualQuery\b").expect("valid ranking subquery regex"));
+        return unsorted.is_match(sql).then(|| "NULL".to_string());
+    };
     let order_by = caps.get(1)?.as_str().trim();
     if order_by.is_empty() {
         return None;
@@ -3990,6 +3996,18 @@ mod tests {
         // The reference is quoted to match the subquery's (now quoted) alias.
         assert!(result.translated_sql.contains("ORDER BY \"20\" DESC, \"name\" ASC)"));
         assert!(!result.translated_sql.contains("OVER (PARTITION BY \"type\" ORDER BY \"20\" DESC, log_action.name"));
+    }
+
+    #[test]
+    fn ranks_an_unsorted_query_in_any_order() {
+        let sql = "SELECT CASE WHEN counter = 5 THEN 'o' ELSE `dim` END AS `dim`, sum(`1`) AS `1` \
+                   FROM ( SELECT `dim`, CASE WHEN @counter = 5 THEN 5 ELSE @counter:=@counter+1 END AS counter, `1` \
+                   FROM ( SELECT @counter:=0 ) initCounter, \
+                   ( SELECT dim AS `dim`, count(*) AS `1` FROM log GROUP BY dim ) actualQuery \
+                   ) AS withCounter GROUP BY counter";
+        let result = translate_sql(sql, &TranslatorConfig::default()).unwrap();
+        assert!(!result.translated_sql.contains("@counter"));
+        assert!(result.translated_sql.contains("LEAST(ROW_NUMBER() OVER (ORDER BY NULL), 5)"), "{}", result.translated_sql);
     }
 
     #[test]
